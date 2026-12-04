@@ -62,6 +62,9 @@ class EnipConfig(object):
         self.mode = cfg["mode"]
         self.timeout = float(cfg["timeout"])
         self.latency = float(cfg["latency"])
+        # Address reported in ListIdentity. Defaults to the listening socket's address,
+        # which inside a container or behind NAT is not what a real device would report.
+        self.advertised_address = cfg.get("advertised_address")
 
         self.dtags = []
         for t in cfg.get("tags", []):
@@ -138,7 +141,7 @@ class EnipServer(object):
                         break
                     del accum[:consumed]
                     response, session_handle, is_nop = protocol.dispatch_message(
-                        msg, session_handle, local[0]
+                        msg, session_handle, self.config.advertised_address or local[0]
                     )
                     if is_nop:
                         session.log_event(event_type="ENIP_NOP")
@@ -184,7 +187,7 @@ class EnipServer(object):
                     return
                 del accum[:consumed]
                 response, session_handle, is_nop = protocol.dispatch_message(
-                    msg, session_handle, local_addr
+                    msg, session_handle, self.config.advertised_address or local_addr
                 )
                 if is_nop:
                     session.log_event(event_type="ENIP_NOP")

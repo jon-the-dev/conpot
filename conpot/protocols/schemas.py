@@ -99,6 +99,7 @@ enip = Schema(
             "mode": str,
             "latency": Or(int, float),
             "timeout": Or(int, float),
+            Optional("advertised_address"): str,
             "device_info": {
                 "VendorId": int,
                 "ProductName": str,
