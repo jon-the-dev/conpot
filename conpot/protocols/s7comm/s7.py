@@ -513,7 +513,7 @@ class S7(object):
             ssl_resp_head = ""
 
         ssl_resp_params = pack(
-            "!BBBBBBBB",
+            "!BBBBBBBBBBH",
             0x00,  # SSL DIAG
             0x01,  # unknown
             0x12,  # unknown
@@ -521,8 +521,11 @@ class S7(object):
             0x12,  # unknown, maybe 0x11 + 1
             0x84,  # function; response to 0x44
             0x01,  # subfunction; readszl
-            0x01,
-        )  # sequence ( = sequence + 1 )
+            0x01,  # sequence ( = sequence + 1 )
+            0x00,  # data unit reference number
+            0x00,  # last data unit (0x00 = yes)
+            0x0000,  # error code
+        )
         return ssl_index_description, ssl_resp_params, ssl_resp_head + ssl_resp_data
 
     # W#16#011C
@@ -624,7 +627,7 @@ class S7(object):
 
         ssl_resp_packet = ssl_resp_head + ssl_resp_data
         ssl_resp_params = pack(
-            "!BBBBBBBB",
+            "!BBBBBBBBBBH",
             0x00,  # SSL DIAG
             0x01,  # unknown
             0x12,  # unknown
@@ -632,7 +635,10 @@ class S7(object):
             0x12,  # unknown, maybe 0x11 + 1
             0x84,  # function; response to 0x44
             0x01,  # subfunction; readszl
-            0x01,
-        )  # sequence ( = sequence + 1 )
+            0x01,  # sequence ( = sequence + 1 )
+            0x00,  # data unit reference number
+            0x00,  # last data unit (0x00 = yes)
+            0x0000,  # error code
+        )
 
         return "", ssl_resp_params, ssl_resp_packet
