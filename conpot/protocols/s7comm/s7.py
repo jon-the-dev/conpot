@@ -431,86 +431,59 @@ class S7(object):
         return b"", b""
 
     # W#16#xy11 - module identification
+    # Fallback version words when the template sets no s7_*_version databus key.
+    _DEFAULT_VERSIONS = {
+        "s7_module_version": (0x0, 0x0),
+        "s7_hardware_version": (0x5633, 0x539),
+        "s7_firmware_version": (0x5633, 0x53A),
+    }
+
+    def _version_words(self, key):
+        """Encode "V4.4.0" as SZL words: ('V', major), (minor, patch)."""
+        if not self.data_bus.has_key(key):
+            return self._DEFAULT_VERSIONS[key]
+        major, minor, patch = (
+            int(part) for part in str(self.data_bus.get_value(key)).lstrip("Vv").split(".")
+        )
+        return (0x5600 | major, (minor << 8) | patch)
+
     def request_ssl_17(self, data_ssl_index):
-        # just for convenience
+        # SZL-ID W#16#0011 returns every identification record. A single record is
+        # W#16#0111, which is not emulated. Scanners such as nmap s7-info expect all three.
         current_ssl = S7.ssl_lists["W#16#xy11"]
-
-        if data_ssl_index == 1:  # 0x0001 - component identification
-            ssl_index_description = "Component identification"
-
-            ssl_resp_data = pack(
-                "!HHHHH20sHHH",
-                17,  # 1  WORD   ( ID )
-                data_ssl_index,  # 1  WORD   ( Index )
-                28,  # 1  WORD   ( Length of payload after element count )
-                0x01,  # 1  WORD   ( 1 element follows )
-                data_ssl_index,  # 1  WORD   ( Data Index )
-                str_to_bytes(self.data_bus.get_value(current_ssl["W#16#0001"])),
-                # 10 WORDS  ( MLFB of component: 20 bytes => 19 chars + 1 blank (0x20) )
-                0x0,  # 1  WORD   ( RESERVED )
-                0x0,  # 1  WORD   ( Output state of component )
-                0x0,
-            )  # 1  WORD   ( RESERVED )
-
-            ssl_resp_head = pack(
-                "!BBH",
-                0xFF,  # 1  BYTE   ( Data Error Code. 0xFF = OK )
-                0x09,  # 1  BYTE   ( Data Type. 0x09 = Char/String )
-                len(ssl_resp_data),
-            )  # 1  WORD   ( Length of following data )
-
-        elif data_ssl_index == 6:  # 0x0006 - hardware identification
-            ssl_index_description = "Hardware identification"
-
-            ssl_resp_data = pack(
-                "!HHHHH20sHHH",
-                17,  # 1  WORD   ( ID )
-                data_ssl_index,  # 1  WORD   ( Index )
-                28,  # 1  WORD   ( Length of payload after element count )
-                0x01,  # 1  WORD   ( 1 element follows )
-                data_ssl_index,  # 1  WORD   ( Data Index )
-                str_to_bytes(self.data_bus.get_value(current_ssl["W#16#0006"])),
-                # 10 WORDS  ( MLFB of component: 20 bytes => 19 chars + 1 blank (0x20) )
-                0x0,  # 1  WORD   ( RESERVED )
-                0x5633,  # 1  WORD   ( 'V' and first digit '3' as ASCII bytes )
-                0x539,
-            )  # 1  WORD   ( remaining digits of version number )
-
-            ssl_resp_head = pack(
-                "!BBH",
-                0xFF,  # 1  BYTE   ( Data Error Code. 0xFF = OK )
-                0x09,  # 1  BYTE   ( Data Type. 0x09 = Char/String )
-                len(ssl_resp_data),
-            )  # 1  WORD   ( Length of following data )
-
-        elif data_ssl_index == 7:  # 0x0007 - firmware identification
-            ssl_index_description = "Firmware identification"
-
-            ssl_resp_data = pack(
-                "!HHHHH20sHHH",
-                17,  # 1  WORD   ( ID )
-                data_ssl_index,  # 1  WORD   ( Index )
-                28,  # 1  WORD   ( Length of payload after element count )
-                0x01,  # 1  WORD   ( 1 element follows )
-                data_ssl_index,  # 1  WORD   ( Data Index )
-                str_to_bytes(str(0x0)),  # 10 WORDS  ( RESERVED )
-                0x0,  # 1  WORD   ( RESERVED )
-                0x5633,  # 1  WORD   ( 'V' and first digit '3' as ASCII bytes )
-                0x53A,
-            )  # 1  WORD   ( remaining digits of version number )
-
-            ssl_resp_head = pack(
-                "!BBH",
-                0xFF,  # 1  BYTE   ( Data Error Code. 0xFF = OK )
-                0x09,  # 1  BYTE   ( Data Type. 0x09 = Char/String )
-                len(ssl_resp_data),
-            )  # 1  WORD   ( Length of following data )
-        else:
-            ssl_index_description = "UNKNOWN / UNDEFINED / RESERVED {0}".format(
-                hex(data_ssl_index)
+        records = [
+            (0x0001, current_ssl.get("W#16#0001"), "s7_module_version"),
+            (0x0006, current_ssl.get("W#16#0006"), "s7_hardware_version"),
+            (0x0007, None, "s7_firmware_version"),
+        ]
+        record_data = b""
+        for index, mlfb_key, version_key in records:
+            mlfb = self.data_bus.get_value(mlfb_key) if mlfb_key else ""
+            record_data += pack(
+                "!H20sHHH",
+                index,
+                str_to_bytes(mlfb),  # MLFB: 20 bytes
+                0x0,  # BGTyp
+                *self._version_words(version_key),  # Ausbg, Ausbe
             )
-            ssl_resp_data = ""
-            ssl_resp_head = ""
+
+        ssl_resp_data = (
+            pack(
+                "!HHHH",
+                17,  # SZL-ID
+                data_ssl_index,  # index as requested
+                28,  # length of one record
+                len(records),  # record count
+            )
+            + record_data
+        )
+        ssl_resp_head = pack(
+            "!BBH",
+            0xFF,  # Data Error Code. 0xFF = OK
+            0x09,  # Data Type. 0x09 = Char/String
+            len(ssl_resp_data),
+        )
+        ssl_index_description = "Module identification"
 
         ssl_resp_params = pack(
             "!BBBBBBBBBBH",

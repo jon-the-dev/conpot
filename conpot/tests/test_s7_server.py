@@ -69,7 +69,7 @@ class TestS7Server(unittest.TestCase):
         s7_con.plc_stop_function()
 
         dic = {
-            17: {1: "v.0.0"},
+            17: {1: "v.0.0", 6: "v.86.51", 7: "v.51.5.58"},
             28: {
                 1: "Technodrome",
                 2: "Siemens, SIMATIC, S7-200",

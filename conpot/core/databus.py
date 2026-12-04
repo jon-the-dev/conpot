@@ -39,6 +39,9 @@ class Databus(object):
             logger.debug("(K, V): (%s, %s)" % (key, item))
             return item
 
+    def has_key(self, key):
+        return key in self._data
+
     def get_stored_value(self, key):
         """Return the object backing ``key`` without invoking it."""
         logger.debug("DataBus: Get stored value from key: [%s]", key)
