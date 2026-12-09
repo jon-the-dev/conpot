@@ -331,7 +331,7 @@ class S7(object):
 
         if self.pdu_type in (2, 3):
             # type 2 and 3 feature an additional RESULT INFORMATION header
-            self.result_info = unpack("!H", packet[10:12])
+            self.result_info = unpack("!H", packet[10:12])[0]
             header_offset = 2
         else:
             header_offset = 0

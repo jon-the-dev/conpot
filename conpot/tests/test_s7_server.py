@@ -221,3 +221,12 @@ class TestS7Server(unittest.TestCase):
         self.assertEqual(packet.parameters, b"\x28")
         self.assertTrue(S7.cpu_running)
         con.s.close()
+
+    def test_malformed_frame_keeps_connection(self):
+        con = self._connect()
+        # garbage S7 payload in a valid TPKT/COTP DT frame
+        bad = b"\x03\x00\x00\x0d\x02\xf0\x80\xff\xff\xff\xff\xff\xff"
+        con.s.sendall(bad)
+        data = con.ReadVar(0x84, 1, 0, 2)
+        self.assertEqual(len(data), 2)
+        con.s.close()

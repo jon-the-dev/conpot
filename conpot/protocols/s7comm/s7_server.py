@@ -15,8 +15,6 @@
 # Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
-import time
-
 import codecs
 import socket
 from struct import unpack
@@ -25,6 +23,7 @@ from conpot.protocols.s7comm.cotp import COTP as COTP_BASE_packet
 from conpot.protocols.s7comm.cotp import COTP_ConnectionRequest
 from conpot.protocols.s7comm.cotp import COTP_ConnectionConfirm
 from conpot.protocols.s7comm.s7 import S7
+from conpot.protocols.s7comm.exceptions import AssembleException, ParseException
 from conpot.protocols.s7comm.s7_memory_map import S7MemoryMap
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
@@ -45,7 +44,6 @@ class S7Server(object):
         self.server = None
         S7.ssl_lists = self.ssl_lists
         S7.memory_map = self.memory_map
-        self.start_time = None  # Initialize later
 
         for ssl in template.get("system_status_lists", []):
             ssl_id = ssl["id"]
@@ -59,6 +57,98 @@ class S7Server(object):
         logger.debug("Conpot debug info: S7 SSL/SZL: {0}".format(self.ssl_lists))
         logger.info("Conpot S7Comm initialized")
 
+    @staticmethod
+    def _recv_exact(sock, size):
+        """Read exactly `size` bytes; returns None if the peer closed early."""
+        buf = b""
+        while len(buf) < size:
+            chunk = sock.recv(size - len(buf))
+            if not chunk:
+                return None
+            buf += chunk
+        return buf
+
+    @staticmethod
+    def _wrap_s7(s7_packet):
+        cotp = COTP_BASE_packet(0xF0, 0x80, s7_packet.pack()).pack()
+        return TPKT(3, cotp).pack()
+
+    def _log_s7(self, s7_packet, session):
+        logger.info(
+            "Received S7 packet: magic:%s pdu_type:%s reserved:%s req_id:%s param_len:%s "
+            "data_len:%s result_inf:%s session_id:%s",
+            s7_packet.magic,
+            s7_packet.pdu_type,
+            s7_packet.reserved,
+            s7_packet.request_id,
+            s7_packet.param_length,
+            s7_packet.data_length,
+            s7_packet.result_info,
+            session.id,
+        )
+
+    def _handle_cotp_cr(self, sock, data, cotp_base_packet, session):
+        cr = COTP_ConnectionRequest().dissect(cotp_base_packet.payload)
+        logger.info(
+            "Received COTP Connection Request: dst-ref:{0} src-ref:{1} dst-tsap:{2} src-tsap:{3} "
+            "tpdu-size:{4}. ({5})".format(
+                cr.dst_ref,
+                cr.src_ref,
+                cr.dst_tsap,
+                cr.src_tsap,
+                cr.tpdu_size,
+                session.id,
+            )
+        )
+        cc = COTP_ConnectionConfirm(
+            cr.src_ref, cr.dst_ref, 0, cr.src_tsap, cr.dst_tsap, 0x0A
+        ).assemble()
+        response = TPKT(3, COTP_BASE_packet(0xD0, 0, cc).pack()).pack()
+        sock.sendall(response)
+        session.log_event(
+            request=codecs.encode(data, "hex"), response=codecs.encode(response, "hex")
+        )
+
+    def _handle_s7(self, sock, data, cotp_base_packet, address, session):
+        s7_packet = S7().parse(cotp_base_packet.trailer)
+        self._log_s7(s7_packet, session)
+
+        if s7_packet.pdu_type == 1 and s7_packet.param == 0xF0:
+            # setup communication / PDU negotiation
+            response = self._wrap_s7(
+                S7(3, 0, s7_packet.request_id, 0, s7_packet.parameters)
+            )
+        else:
+            result = s7_packet.handle(address[0], session=session)
+            if result is None:
+                logger.info(
+                    "Unsupported S7 function 0x%02x. (%s)", s7_packet.param, session.id
+                )
+                session.log_event(
+                    error="Unsupported S7 function: {0}".format(s7_packet.param)
+                )
+                return
+            response_param, response_data = result
+            # Job read/write and CPU stop/start -> Ack-Data (0x03); SZL/userdata -> 0x07
+            if s7_packet.param in (0x04, 0x05, 0x28, 0x29):
+                resp_pdu_type = 3
+            else:
+                resp_pdu_type = 7
+            response = self._wrap_s7(
+                S7(
+                    resp_pdu_type,
+                    0,
+                    s7_packet.request_id,
+                    0,
+                    response_param,
+                    response_data,
+                )
+            )
+        sock.sendall(response)
+        session.log_event(
+            request=codecs.encode(data, "hex"), response=codecs.encode(response, "hex")
+        )
+
     def handle(self, sock, address):
         sock.settimeout(self.timeout)
         session = conpot_core.get_session(
@@ -68,7 +158,6 @@ class S7Server(object):
             sock.getsockname()[0],
             sock.getsockname()[1],
         )
-        self.start_time = time.time()
         logger.info(
             "New S7 connection from {0}:{1}. ({2})".format(
                 address[0], address[1], session.id
@@ -78,201 +167,48 @@ class S7Server(object):
 
         try:
             while True:
-                data = sock.recv(4, socket.MSG_WAITALL)
-                if len(data) == 0:
-                    session.log_event(event_type="CONNECTION_LOST")
+                header = self._recv_exact(sock, 4)
+                if header is None:
                     break
 
-                _, _, length = unpack("!BBH", data[:4])
-                # check for length
-                if length <= 4:
-                    logger.info("S7 error: Invalid length")
-                    session.log_event(error="S7 error: Invalid length")
+                version, _, length = unpack("!BBH", header)
+                if version != 3 or length <= 4:
+                    logger.info("S7 error: Invalid TPKT header")
+                    session.log_event(error="S7 error: Invalid TPKT header")
                     break
-                data += sock.recv(length - 4, socket.MSG_WAITALL)
+                body = self._recv_exact(sock, length - 4)
+                if body is None:
+                    break
+                data = header + body
 
-                tpkt_packet = TPKT().parse(data)
-                cotp_base_packet = COTP_BASE_packet().parse(tpkt_packet.payload)
-                if cotp_base_packet.tpdu_type == 0xE0:
-                    # connection request
-                    cotp_cr_request = COTP_ConnectionRequest().dissect(
-                        cotp_base_packet.payload
-                    )
-                    logger.info(
-                        "Received COTP Connection Request: dst-ref:{0} src-ref:{1} dst-tsap:{2} src-tsap:{3} "
-                        "tpdu-size:{4}. ({5})".format(
-                            cotp_cr_request.dst_ref,
-                            cotp_cr_request.src_ref,
-                            cotp_cr_request.dst_tsap,
-                            cotp_cr_request.src_tsap,
-                            cotp_cr_request.tpdu_size,
-                            session.id,
-                        )
-                    )
-
-                    # confirm connection response
-                    cotp_cc_response = COTP_ConnectionConfirm(
-                        cotp_cr_request.src_ref,
-                        cotp_cr_request.dst_ref,
-                        0,
-                        cotp_cr_request.src_tsap,
-                        cotp_cr_request.dst_tsap,
-                        0x0A,
-                    ).assemble()
-
-                    # encapsulate and transmit
-                    cotp_resp_base_packet = COTP_BASE_packet(
-                        0xD0, 0, cotp_cc_response
-                    ).pack()
-                    tpkt_resp_packet = TPKT(3, cotp_resp_base_packet).pack()
-                    sock.send(tpkt_resp_packet)
-
-                    session.log_event(
-                        request=codecs.encode(data, "hex"),
-                        response=codecs.encode(tpkt_resp_packet, "hex"),
-                    )
-
-                    data = sock.recv(1024)
-
-                    # another round of parsing payloads
+                try:
                     tpkt_packet = TPKT().parse(data)
                     cotp_base_packet = COTP_BASE_packet().parse(tpkt_packet.payload)
-
-                    if cotp_base_packet.tpdu_type == 0xF0:
-                        logger.info(
-                            "Received known COTP TPDU: {0}. ({1})".format(
-                                cotp_base_packet.tpdu_type, session.id
-                            )
-                        )
-
-                        # will throw exception if the packet does not contain the S7 magic number (0x32)
-                        S7_packet = S7().parse(cotp_base_packet.trailer)
-                        logger.info(
-                            "Received S7 packet: magic:%s pdu_type:%s reserved:%s req_id:%s param_len:%s "
-                            "data_len:%s result_inf:%s session_id:%s",
-                            S7_packet.magic,
-                            S7_packet.pdu_type,
-                            S7_packet.reserved,
-                            S7_packet.request_id,
-                            S7_packet.param_length,
-                            S7_packet.data_length,
-                            S7_packet.result_info,
-                            session.id,
-                        )
-
-                        # request pdu
-                        if S7_packet.pdu_type == 1:
-                            # 0xf0 == Request for connect / pdu negotiate
-                            if S7_packet.param == 0xF0:
-                                # create S7 response packet
-                                s7_resp_negotiate_packet = S7(
-                                    3, 0, S7_packet.request_id, 0, S7_packet.parameters
-                                ).pack()
-                                # wrap s7 the packet in cotp
-                                cotp_resp_negotiate_packet = COTP_BASE_packet(
-                                    0xF0, 0x80, s7_resp_negotiate_packet
-                                ).pack()
-                                # wrap the cotp packet
-                                tpkt_resp_packet = TPKT(
-                                    3, cotp_resp_negotiate_packet
-                                ).pack()
-                                sock.send(tpkt_resp_packet)
-
-                                session.log_event(
-                                    request=codecs.encode(data, "hex"),
-                                    response=codecs.encode(tpkt_resp_packet, "hex"),
-                                )
-
-                                # handshake done, give some more data.
-                                data = sock.recv(1024)
-
-                                while data:
-                                    tpkt_packet = TPKT().parse(data)
-                                    cotp_base_packet = COTP_BASE_packet().parse(
-                                        tpkt_packet.payload
-                                    )
-
-                                    if cotp_base_packet.tpdu_type == 0xF0:
-                                        S7_packet = S7().parse(cotp_base_packet.trailer)
-                                        logger.info(
-                                            "Received S7 packet: magic:%s pdu_type:%s reserved:%s "
-                                            "req_id:%s param_len:%s data_len:%s result_inf:%s session_id:%s",
-                                            S7_packet.magic,
-                                            S7_packet.pdu_type,
-                                            S7_packet.reserved,
-                                            S7_packet.request_id,
-                                            S7_packet.param_length,
-                                            S7_packet.data_length,
-                                            S7_packet.result_info,
-                                            session.id,
-                                        )
-
-                                        (
-                                            response_param,
-                                            response_data,
-                                        ) = S7_packet.handle(
-                                            address[0], session=session
-                                        )
-                                        # Job read/write and CPU stop/start → Ack-Data (0x03);
-                                        # SZL/userdata → 0x07
-                                        if S7_packet.param in (0x04, 0x05, 0x28, 0x29):
-                                            resp_pdu_type = 3
-                                        else:
-                                            resp_pdu_type = 7
-                                        s7_resp_packet = S7(
-                                            resp_pdu_type,
-                                            0,
-                                            S7_packet.request_id,
-                                            0,
-                                            response_param,
-                                            response_data,
-                                        ).pack()
-                                        cotp_resp_packet = COTP_BASE_packet(
-                                            0xF0, 0x80, s7_resp_packet
-                                        ).pack()
-                                        tpkt_resp_packet = TPKT(
-                                            3, cotp_resp_packet
-                                        ).pack()
-                                        sock.send(tpkt_resp_packet)
-
-                                        session.log_event(
-                                            request=codecs.encode(data, "hex"),
-                                            response=codecs.encode(
-                                                tpkt_resp_packet, "hex"
-                                            ),
-                                        )
-
-                                    data = sock.recv(1024)
+                    if cotp_base_packet.tpdu_type == 0xE0:
+                        self._handle_cotp_cr(sock, data, cotp_base_packet, session)
+                    elif cotp_base_packet.tpdu_type == 0xF0:
+                        self._handle_s7(sock, data, cotp_base_packet, address, session)
                     else:
                         logger.info(
-                            "Received unknown COTP TPDU after handshake: {0}".format(
+                            "Received unknown COTP TPDU: {0}".format(
                                 cotp_base_packet.tpdu_type
                             )
                         )
                         session.log_event(
-                            error="Received unknown COTP TPDU after handshake: {0}".format(
+                            error="Received unknown COTP TPDU: {0}".format(
                                 cotp_base_packet.tpdu_type
                             )
                         )
-                else:
-                    logger.info(
-                        "Received unknown COTP TPDU before handshake: {0}".format(
-                            cotp_base_packet.tpdu_type
-                        )
-                    )
-                    session.log_event(
-                        error="Received unknown COTP TPDU before handshake: {0}".format(
-                            cotp_base_packet.tpdu_type
-                        )
-                    )
+                except (ParseException, AssembleException) as e:
+                    # malformed or unsupported request; keep the connection alive
+                    logger.info("S7 parse error: %s. (%s)", e, session.id)
+                    session.log_event(error="S7 parse error: {0}".format(e))
 
         except socket.timeout:
-            session.log_event(event_type="CONNECTION_LOST")
             logger.debug(
                 "Socket timeout, remote: {0}. ({1})".format(address[0], session.id)
             )
         except socket.error:
-            session.log_event(event_type="CONNECTION_LOST")
             logger.debug(
                 "Connection reset by peer, remote: {0}. ({1})".format(
                     address[0], session.id
@@ -284,6 +220,12 @@ class S7Server(object):
                     e, address[0], session.id
                 )
             )
+        finally:
+            session.log_event(event_type="CONNECTION_LOST")
+            try:
+                sock.close()
+            except OSError:
+                pass
 
     async def start(self, host, port):
         self.host = host
