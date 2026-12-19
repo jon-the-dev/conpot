@@ -1,0 +1,13 @@
+[core.template]
+unit = "SunSpec three-phase inverter"
+vendor = "Example Solar"
+description = "Grid-tied PV inverter with the SunSpec common and three-phase inverter models on Modbus/TCP"
+protocols = ["modbus"]
+creator = "the conpot team"
+
+[core.databus.key_value_mappings]
+# params: [manufacturer, model, version, serial], rated watts (up to 32000),
+# commissioning date. This is an example identity: change it before deploying,
+# here and in [modbus.device_info].
+# Sunrise and sunset follow the clock of the machine, so set its time zone.
+sunspec_registers = { function = "conpot.emulators.sunspec.ThreePhaseInverter", params = [["Example Solar", "EX-10K", "1.0.0", "EXAMPLE-0001"], 10000, "2024-03-01"] }
