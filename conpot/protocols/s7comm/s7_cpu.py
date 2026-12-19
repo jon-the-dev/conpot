@@ -1,0 +1,95 @@
+# Copyright (C) 2026 MushMush Foundation
+#
+# This program is free software; you can redistribute it and/or
+# modify it under the terms of the GNU General Public License
+# as published by the Free Software Foundation; either version 2
+# of the License, or (at your option) any later version.
+
+"""Emulated S7 CPU state, reported in the status SZLs.
+
+The record layouts and the values for a running CPU are those of a CPU 315-2
+PN/DP (github.com/gymgit/s7-pcaps, tia_s300_goOnline.pcapng frames 42, 58 and
+62, step7_s300_stop.pcapng frame 3).
+"""
+
+import threading
+from collections import deque
+from datetime import datetime
+from struct import pack
+
+# Entries SZL 0x00A0 returned for index 0 in the capture.
+DIAGNOSTIC_BUFFER_SIZE = 10
+
+# Diagnostic events without their time stamp: event ID, priority class, mode
+# transition (old and new mode in one nibble each), 8 bytes of information.
+_EVENT_PG_STOP = bytes.fromhex("4304ff840000000000000000")
+_EVENTS_PG_WARM_RESTART = (
+    bytes.fromhex("4301ff46c772430408147714"),
+    bytes.fromhex("13811b64c772430408147714"),
+    bytes.fromhex("4302ff68c700000008147714"),
+)
+
+# Operating modes in SZL 0x0424
+_MODE_STOP = 0x04
+_MODE_RUN = 0x08
+
+# LED IDs the captured CPU reports in SZL 0x0019 and 0x0074
+_LED_RUN = 0x04
+_LED_STOP = 0x05
+_LEDS = (0x01, _LED_RUN, _LED_STOP, 0x06, 0x0B, 0x0C, 0x15)
+
+
+def _timestamp(moment):
+    """8-byte BCD DATE_AND_TIME; the last nibble is the weekday, Sunday = 1."""
+    digits = "{0:%y%m%d%H%M%S}{1:03d}{2}".format(
+        moment, moment.microsecond // 1000, moment.isoweekday() % 7 + 1
+    )
+    return bytes.fromhex(digits)
+
+
+class S7CPU(object):
+    """Operating mode and diagnostic buffer of one emulated CPU.
+
+    Thread safe: every client connection has its own worker thread.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._events = deque(maxlen=DIAGNOSTIC_BUFFER_SIZE)
+        self.running = False
+        self.start()
+
+    def _set_mode(self, running, events):
+        with self._lock:
+            if self.running == running:
+                return
+            self.running = running
+            for event in events:
+                self._events.appendleft(event + _timestamp(datetime.now()))
+
+    def start(self):
+        # A cold start is recorded as a warm restart too: its events are not
+        # in the captures.
+        self._set_mode(True, _EVENTS_PG_WARM_RESTART)
+
+    def stop(self):
+        self._set_mode(False, (_EVENT_PG_STOP,))
+
+    def mode_record(self):
+        """Record of SZL 0x0424, the current operating mode.
+
+        UNVERIFIED: the event ID 0x5144 was captured in RUN only; here STOP
+        differs in the mode byte alone.
+        """
+        mode = _MODE_RUN if self.running else _MODE_STOP
+        return pack("!HBB8x", 0x5144, 0xFF, mode) + _timestamp(datetime.now())
+
+    def led_records(self):
+        """Records of SZL 0x0019 and 0x0074: LED ID, on, flashing."""
+        lit = _LED_RUN if self.running else _LED_STOP
+        return [pack("!HBB", led, led == lit, 0) for led in _LEDS]
+
+    def diagnostic_records(self):
+        """Records of SZL 0x00A0, newest first."""
+        with self._lock:
+            return list(self._events)

@@ -23,6 +23,7 @@ from conpot.protocols.s7comm.cotp import COTP_ConnectionRequest
 from conpot.protocols.s7comm.cotp import COTP_ConnectionConfirm
 from conpot.protocols.s7comm.exceptions import ParseException
 from conpot.protocols.s7comm.s7 import S7
+from conpot.protocols.s7comm.s7_cpu import S7CPU
 from conpot.protocols.s7comm.s7_memory_map import S7MemoryMap
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
@@ -48,6 +49,7 @@ class S7Server(object):
         self.ssl_lists = {}
         self.ssl_versions = {}
         self.memory_map = S7MemoryMap()
+        self.cpu = S7CPU()
         self.server = None
         S7.ssl_lists = self.ssl_lists
         S7.ssl_versions = self.ssl_versions
@@ -134,7 +136,7 @@ class S7Server(object):
             request.result_info,
             session.id,
         )
-        reply, refusal = request.respond(address[0], session=session)
+        reply, refusal = request.respond(self.cpu, address[0], session=session)
         event = dict(request.decoded, request=_logged_hex(frame))
         if refusal is not None:
             logger.info("S7 request refused: %s. (%s)", refusal, session.id)

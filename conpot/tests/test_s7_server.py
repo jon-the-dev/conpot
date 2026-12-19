@@ -405,7 +405,7 @@ class TestS7Server(unittest.TestCase):
         con.s.close()
 
     def test_plc_stop_is_ack_data(self):
-        S7.cpu_running = True
+        self.s7_instance.cpu.start()
         con = self._connect()
         packet = con.plc_stop_function()
         self.assertIsNotNone(packet)
@@ -413,18 +413,18 @@ class TestS7Server(unittest.TestCase):
         self.assertEqual(packet.error, 0)
         self.assertEqual(packet.parameters, b"\x29")
         self.assertEqual(packet.data, b"")
-        self.assertFalse(S7.cpu_running)
+        self.assertFalse(self.s7_instance.cpu.running)
         con.s.close()
 
     def test_plc_start_is_ack_data(self):
-        S7.cpu_running = False
+        self.s7_instance.cpu.stop()
         con = self._connect()
         packet = con.plc_start_function(b"COLD_START")
         self.assertIsNotNone(packet)
         self.assertEqual(packet.type, 3)
         self.assertEqual(packet.error, 0)
         self.assertEqual(packet.parameters, b"\x28")
-        self.assertTrue(S7.cpu_running)
+        self.assertTrue(self.s7_instance.cpu.running)
         con.s.close()
 
     def _job(self, sock, params, data=b"", ref=0x0B00):
@@ -551,3 +551,90 @@ class TestS7Server(unittest.TestCase):
         self.assertEqual(refused[1]["subfunction"], 1)
         self.assertEqual(refused[1]["szl_id"], 0x9999)
         self.assertEqual(refused[1]["szl_index"], 3)
+
+    # Captured requests of python-snap7, STEP 7 and TIA Portal
+    # (github.com/gymgit/s7-pcaps).
+    PLC_STOP = bytes.fromhex("29000000000009") + b"P_PROGRAM"
+    PLC_HOT_START = bytes.fromhex("28000000000000fd000009") + b"P_PROGRAM"
+    PLC_COLD_START = bytes.fromhex("28000000000000fd0002432009") + b"P_PROGRAM"
+
+    def _read_szl(self, sock, szl_id, index=0):
+        """Return the SZL data after the 8-byte header, checking the header."""
+        params = bytes.fromhex("0001120411440100")
+        item = pack("!BBHHH", 0xFF, 0x09, 4, szl_id, index)
+        _, _, _, reply_params, data = self._userdata(sock, params, item)
+        self.assertEqual(reply_params[10:12], b"\x00\x00")
+        got_id, _, size, count = unpack("!HHHH", data[4:12])
+        self.assertEqual(got_id, szl_id)
+        self.assertEqual(len(data) - 12, size * count)
+        return [data[12 + i * size : 12 + (i + 1) * size] for i in range(count)]
+
+    def _leds(self, sock, szl_id):
+        return {r[1]: r[2] for r in self._read_szl(sock, szl_id)}
+
+    def test_cpu_stop_and_start_show_in_status_szls(self):
+        sock = self._handshaked_socket()
+        steps = (
+            (None, 0x08, 1, 0, b"\x43\x02\xff\x68"),
+            (self.PLC_STOP, 0x04, 0, 1, b"\x43\x04\xff\x84"),
+            (self.PLC_HOT_START, 0x08, 1, 0, b"\x43\x02\xff\x68"),
+            (self.PLC_STOP, 0x04, 0, 1, b"\x43\x04\xff\x84"),
+            (self.PLC_COLD_START, 0x08, 1, 0, b"\x43\x02\xff\x68"),
+        )
+        for request, mode, run_led, stop_led, event in steps:
+            if request:
+                reply = self._job(sock, request)
+                self.assertEqual(reply[0], 3)
+                self.assertEqual(reply[2:], (0, request[:1], b""))
+            (state,) = self._read_szl(sock, 0x0424)
+            self.assertEqual((len(state), state[3]), (20, mode))
+            for szl_id in (0x0019, 0x0074):
+                leds = self._leds(sock, szl_id)
+                self.assertEqual((leds[4], leds[5]), (run_led, stop_led))
+            # Newest diagnostic buffer entry first
+            self.assertEqual(self._read_szl(sock, 0x00A0)[0][:4], event)
+        sock.close()
+
+    def test_diagnostic_buffer_is_bounded(self):
+        for _ in range(50):
+            self.s7_instance.cpu.stop()
+            self.s7_instance.cpu.start()
+        sock = self._handshaked_socket()
+        self.assertEqual(len(self._read_szl(sock, 0x00A0)), 10)
+        sock.close()
+
+    def test_cpu_state_is_per_server_instance(self):
+        other = S7Server(template={}, template_directory="", args=None)
+        self.s7_instance.cpu.stop()
+        self.assertTrue(other.cpu.running)
+
+    def test_pi_services(self):
+        """Compress, copy RAM to ROM, insert and delete are acknowledged."""
+        cases = {
+            "_GARB": ("28000000000000fd0000055f47415242", b""),
+            "_MODU": ("28000000000000fd00024550055f4d4f4455", b"EP"),
+            "_INSE": (
+                "28000000000000fd000a01003041303030303150055f494e5345",
+                b"0A00001P",
+            ),
+            "_DELE": (
+                "28000000000000fd000a01003042303130303041055f44454c45",
+                b"0B01000A",
+            ),
+        }
+        sock = self._handshaked_socket()
+        drain_log_queue(self.handle)
+        for name, (request, _) in cases.items():
+            with self.subTest(name):
+                reply = self._job(sock, bytes.fromhex(request))
+                self.assertEqual((reply[0], reply[2], reply[3]), (3, 0, b"\x28"))
+        self._assert_db_read_works(sock)
+        sock.close()
+        logged = {
+            e["data"]["pi_service"]: e["data"]["pi_argument"]
+            for e in drain_log_queue(self.handle)
+            if "pi_service" in e["data"]
+        }
+        self.assertEqual(set(logged), set(cases))
+        for name, (_, argument) in cases.items():
+            self.assertTrue(logged[name].endswith(argument.decode()))

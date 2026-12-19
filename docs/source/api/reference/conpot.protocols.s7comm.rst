@@ -28,6 +28,14 @@ conpot.protocols.s7comm.s7 module
    :undoc-members:
    :show-inheritance:
 
+conpot.protocols.s7comm.s7\_cpu module
+--------------------------------------
+
+.. automodule:: conpot.protocols.s7comm.s7_cpu
+   :members:
+   :undoc-members:
+   :show-inheritance:
+
 conpot.protocols.s7comm.s7\_server module
 -----------------------------------------
 

@@ -9,7 +9,18 @@ CPU stop and start
 Conpot answers S7comm job ``0x29`` (stop) and ``0x28`` (start) with a
 protocol-correct Ack-Data reply and logs ``PLC_STOP`` / ``PLC_START``. The
 listening process itself is **never** stopped; only the emulated CPU flag
-flips.
+flips. It belongs to the server instance, so all clients of that server see it,
+and it returns to RUN when Conpot restarts.
+
+The state shows in the status SZLs: ``0x0424`` (operating mode), ``0x0019`` and
+``0x0074`` (RUN and STOP LEDs) and ``0x00A0`` (the last 10 diagnostic buffer
+entries). Their layout follows a capture of a CPU 315-2 PN/DP. **Unverified**:
+event ID ``0x5144`` in ``0x0424`` while in STOP, and the buffer entries of a cold
+start, which is recorded like a warm restart.
+
+The other PI services sent with job ``0x28`` (``_GARB`` compress, ``_MODU`` copy
+RAM to ROM, ``_INSE`` activate block, ``_DELE`` delete block) are acknowledged
+and logged as ``pi_service`` and ``pi_argument``.
 
 Automated tests::
 

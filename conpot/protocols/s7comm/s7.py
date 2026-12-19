@@ -18,6 +18,9 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# PI services acknowledged without any effect on the emulated CPU: compress
+# memory, copy RAM to ROM, activate a downloaded block, delete a block.
+_ACKNOWLEDGED_PI_SERVICES = frozenset({b"_GARB", b"_MODU", b"_INSE", b"_DELE"})
 # PI-Service object for CPU control, and the start modes accepted in the data.
 _CPU_CONTROL_OBJECT = b"P_PROGRAM"
 _CPU_START_MODES = frozenset(
@@ -174,9 +177,6 @@ class S7(object):
     # Optional per-item databus keys for version words, keyed like ssl_lists
     ssl_versions = {}
     memory_map = S7MemoryMap()
-    # Emulated CPU mode. Never stop the listening task; a stop probe must
-    # not take the honeypot down.
-    cpu_running = True
 
     def __init__(
         self,
@@ -202,6 +202,7 @@ class S7(object):
         self.parameters = parameters
         self.data = data
         self._session = None
+        self._cpu = None
         # Decoded fields of the request, for the session log
         self.decoded = {}
 
@@ -236,13 +237,14 @@ class S7(object):
         else:
             return 10 + int(self.param_length) + int(self.data_length)
 
-    def respond(self, current_client=None, session=None):
-        """Answer this request.
+    def respond(self, cpu, current_client=None, session=None):
+        """Answer this request on behalf of ``cpu``, an S7CPU.
 
         :return: (reply packet, refusal). The reply is None for PDU types that
             are not requests; refusal is the S7RequestError or None.
         """
         self._session = session
+        self._cpu = cpu
         self.decoded = {"pdu_type": self.pdu_type}
         if self.pdu_type in (PDU_ACK, PDU_ACK_DATA):
             return None, S7RequestError(0, "reply without a pending request")
@@ -516,29 +518,47 @@ class S7(object):
     # SSL/SZL System Status List/Systemzustandsliste
     def plc_stop_signal(self, current_client):
         logger.info("Stop signal received from %s", current_client)
-        S7.cpu_running = False
+        # Only the emulated CPU stops; a stop probe must not take the
+        # honeypot down.
+        self._cpu.stop()
         if self._session is not None:
             self._session.log_event(event_type="PLC_STOP")
         return b"\x29", b""
 
     def plc_control(self):
-        """PI-Service (0x28). Only warm/cold/hot start is emulated."""
-        params = self.parameters
-        data = self.data
-        if not isinstance(params, bytes):
-            params = str_to_bytes(params)
-        if not isinstance(data, bytes):
-            data = str_to_bytes(data)
-        param_strings = _length_prefixed_strings(params)
-        data_strings = _length_prefixed_strings(data)
-        if _CPU_CONTROL_OBJECT in param_strings and any(
-            mode in _CPU_START_MODES for mode in data_strings
-        ):
-            S7.cpu_running = True
+        """PI-Service (0x28): CPU start, memory and block services."""
+        service, argument = self._parse_pi_service()
+        self.decoded.update(
+            pi_service=service.decode("ascii", "replace"),
+            pi_argument=argument.decode("ascii", "replace"),
+        )
+        if service == _CPU_CONTROL_OBJECT:
+            self._cpu.start()
             if self._session is not None:
                 self._session.log_event(event_type="PLC_START")
             return b"\x28", b""
+        if service in _ACKNOWLEDGED_PI_SERVICES:
+            return b"\x28", b""
         return self.request_not_implemented()
+
+    def _parse_pi_service(self):
+        """Return (service name, argument) of a PI-Service request.
+
+        Layout: function code, 7 bytes, argument length (WORD), argument,
+        name length (BYTE), name.
+        """
+        params = self.parameters
+        if len(params) >= 10:
+            name_at = 10 + unpack("!H", params[8:10])[0]
+            name = params[name_at + 1 :]
+            if name and len(name) == params[name_at]:
+                return name, params[10:name_at]
+        # Start with the mode as a string in the data section
+        if _CPU_CONTROL_OBJECT in _length_prefixed_strings(params):
+            for mode in _length_prefixed_strings(self.data):
+                if mode in _CPU_START_MODES:
+                    return _CPU_CONTROL_OBJECT, mode
+        raise S7RequestError(ERROR_WRONG_FRAME, "malformed PI-Service request")
 
     def request_diagnostics(self):
         """Read SZL: dispatch on the SZL-ID, or refuse it."""
@@ -666,6 +686,38 @@ class S7(object):
             0x0111, data_ssl_index, (data_ssl_index,)
         )
         return "Module identification", _szl_response_params(), data
+
+    @staticmethod
+    def _szl_records_response(szl_id, data_ssl_index, records):
+        """Read SZL reply from equally long records."""
+        body = pack("!HHHH", szl_id, data_ssl_index, len(records[0]), len(records))
+        body += b"".join(records)
+        head = pack("!BBH", S7_ITEM_OK, 0x09, len(body))
+        return "", _szl_response_params(), head + body
+
+    # W#16#0424 - current operating mode
+    def request_ssl_1060(self, data_ssl_index):
+        return self._szl_records_response(
+            0x0424, data_ssl_index, [self._cpu.mode_record()]
+        )
+
+    # W#16#0019 - status of all LEDs
+    def request_ssl_25(self, data_ssl_index):
+        return self._szl_records_response(
+            0x0019, data_ssl_index, self._cpu.led_records()
+        )
+
+    # W#16#0074 - status of all LEDs
+    def request_ssl_116(self, data_ssl_index):
+        return self._szl_records_response(
+            0x0074, data_ssl_index, self._cpu.led_records()
+        )
+
+    # W#16#00A0 - diagnostic buffer
+    def request_ssl_160(self, data_ssl_index):
+        return self._szl_records_response(
+            0x00A0, data_ssl_index, self._cpu.diagnostic_records()
+        )
 
     # W#16#011C
     def request_ssl_28(self, data_ssl_index):
