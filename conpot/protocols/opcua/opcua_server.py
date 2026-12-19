@@ -18,7 +18,13 @@ from asyncua import Server, ua
 
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
-from conpot.protocols.opcua.session import run_opcua_session
+from conpot.protocols.opcua.internal_server import ConpotInternalServer
+from conpot.protocols.opcua.limits import ConnectionLimiter, transport_limits
+from conpot.protocols.opcua.security import (
+    SECURITY_POLICIES,
+    load_or_create_identity,
+)
+from conpot.protocols.opcua.session import run_opcua_session, send_error
 from conpot.utils.asyncio_serve import _set_listener_addrs
 
 logger = logging.getLogger(__name__)
@@ -66,7 +72,17 @@ class OPCUAServer(object):
         )
         self.application_uri = str(template.get("application_uri", "urn:conpot:opcua"))
         self._variables = list(template.get("variables", []) or [])
+        self._users = list(template.get("users", []))
+        self.security_policies = list(template.get("security_policies", []))
+        self._certificate = self._private_key = None
+        if self.security_policies:
+            if not template.get("certificate_dir"):
+                raise ValueError("opcua security_policies needs a certificate_dir")
+            self._certificate, self._private_key = load_or_create_identity(
+                template["certificate_dir"], self.application_uri, self.server_name
+            )
 
+        self._connections = ConnectionLimiter()
         self._ua: Server | None = None
         self._ua_started = False
         # Startup waits on _ready right after scheduling start(), so the Events
@@ -93,7 +109,12 @@ class OPCUAServer(object):
         assert self._ua is not None
         self._ua.set_server_name(self.server_name)
         await self._ua.set_application_uri(self.application_uri)
-        self._ua.set_security_policy([ua.SecurityPolicyType.NoSecurity])
+        self._ua.iserver.certificate = self._certificate
+        self._ua.iserver.private_key = self._private_key
+        self._ua.set_security_policy(
+            [ua.SecurityPolicyType.NoSecurity]
+            + [SECURITY_POLICIES[name] for name in self.security_policies]
+        )
 
         idx = await self._ua.register_namespace(self.namespace_uri)
         folder = await self._ua.nodes.objects.add_object(idx, "Plant")
@@ -113,7 +134,8 @@ class OPCUAServer(object):
     async def _bootstrap_ua(self, host: str, port: int) -> None:
         """Init address space + endpoints for the bound host:port (no listen)."""
         with _quiet_nodeset_load():
-            self._ua = Server()
+            self._ua = Server(ConpotInternalServer(self._users))
+            self._ua.limits = transport_limits()
             await self._ua.init()
         endpoint = f"opc.tcp://{host}:{port}{self.endpoint_path}"
         self._ua.set_endpoint(endpoint)
@@ -157,6 +179,16 @@ class OPCUAServer(object):
             session.id,
         )
         session.log_event(event_type="NEW_CONNECTION")
+        connection, evicted = self._connections.add(peer[0], writer)
+        if evicted is not None:
+            send_error(evicted.writer, ua.StatusCodes.BadTcpNotEnoughResources)
+            evicted.writer.close()
+        if connection is None:
+            send_error(writer, ua.StatusCodes.BadTcpNotEnoughResources)
+            session.log_event(
+                event_type="CONNECTION_LOST", error="BadTcpNotEnoughResources"
+            )
+            return
 
         try:
             if self._ua is None or not self._ua_started:
@@ -174,6 +206,7 @@ class OPCUAServer(object):
                 session=session,
                 read_timeout=self.timeout,
                 stop_event=self._stop,
+                connection=connection,
             )
         except Exception as exc:
             from conpot.protocols.opcua.session import _is_peer_disconnect
@@ -183,6 +216,7 @@ class OPCUAServer(object):
             else:
                 logger.exception("OPC UA session error (%s)", session.id)
         finally:
+            self._connections.remove(connection)
             logger.info("OPC UA client disconnected. (%s)", session.id)
             session.log_event(event_type="CONNECTION_LOST")
 
@@ -218,7 +252,10 @@ class OPCUAServer(object):
                 except Exception:
                     pass
                 try:
-                    await writer.wait_closed()
+                    await asyncio.wait_for(writer.wait_closed(), self.timeout)
+                except asyncio.TimeoutError:
+                    # The client stopped reading and won't take the rest.
+                    writer.transport.abort()
                 except Exception, BaseExceptionGroup:
                     pass
 
