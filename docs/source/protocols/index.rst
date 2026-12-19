@@ -16,7 +16,7 @@ shipped templates; override them in your profile.
    * - ``bacnet``
      - 47808
      - ``default``
-     - —
+     - :doc:`bacnet`
    * - ``ads``
      - 48898
      - ``ads``
@@ -101,6 +101,7 @@ CPU stop/restart probes are summarized in :doc:`../usage/stop_restart`.
    :maxdepth: 1
 
    ads
+   bacnet
    dnp3
    enip
    goose
