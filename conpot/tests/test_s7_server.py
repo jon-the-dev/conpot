@@ -15,13 +15,17 @@
 # Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
+import hashlib
 import socket
 import time
 import unittest
 from struct import pack, unpack
 
+from fs import open_fs
+
 import conpot.core as conpot_core
 from conpot.protocols.s7comm.s7 import S7
+from conpot.protocols.s7comm.s7_blocks import MAX_DOWNLOADED_BLOCKS, S7BlockStore
 from conpot.protocols.s7comm.s7_memory_map import S7MemoryMap
 from conpot.protocols.s7comm.s7_server import S7Server
 from conpot.tests.helpers import s7comm_client
@@ -621,8 +625,8 @@ class TestS7Server(unittest.TestCase):
                 b"0A00001P",
             ),
             "_DELE": (
-                "28000000000000fd000a01003042303130303041055f44454c45",
-                b"0B01000A",
+                "28000000000000fd000a01003041303030303141055f44454c45",
+                b"0A00001A",
             ),
         }
         sock = self._handshaked_socket()
@@ -905,3 +909,197 @@ class TestS7Server(unittest.TestCase):
         self.assertEqual(
             (server.cpu.protection_level, server.cpu.password), (2, "toor")
         )
+
+    LIST_ALL = bytes.fromhex("0001120411430100")
+    LIST_TYPE = bytes.fromhex("0001120411430200")
+    BLOCK_INFO = bytes.fromhex("0001120411430300")
+
+    def _block_store(self, **config):
+        """Give the server a block store that writes to memory."""
+        config.setdefault(
+            "blocks", [{"type": "OB", "number": 1, "data": "6500", "name": "MAIN"}]
+        )
+        store = S7BlockStore(config, open_fs("mem://"))
+        # The interface registry keeps the server alive until the process exits.
+        self.addCleanup(setattr, self.s7_instance.cpu, "blocks", None)
+        self.s7_instance.cpu.blocks = store
+        return store
+
+    def _upload(self, sock, name):
+        """Upload a block; return its bytes or the error code."""
+        params = bytes.fromhex("1d0000000000000009") + name
+        pdu_type, _, error, params, _ = self._job(sock, params)
+        if error:
+            return error
+        self.assertEqual((pdu_type, params[:4], params[8]), (3, b"\x1d\x00\x01\x00", 7))
+        upload_id, length = params[4:8], int(params[9:])
+        block, more = b"", 1
+        while more:
+            _, _, error, params, data = self._job(sock, b"\x1e\x00\x00\x00" + upload_id)
+            self.assertEqual((error, params[0]), (0, 0x1E))
+            self.assertEqual(unpack("!HH", data[:4]), (len(data) - 4, 0x00FB))
+            block, more = block + data[4:], params[1]
+        reply = self._job(sock, b"\x1f\x00\x00\x00" + upload_id)
+        self.assertEqual(reply[2:], (0, b"\x1f", b""))
+        self.assertEqual(len(block), length)
+        return block
+
+    def _request_download(self, sock, name, size):
+        params = bytes.fromhex("1a0001000000000009") + name
+        params += "\r1{0:06d}{1:06d}".format(size, 0).encode()
+        return self._job(sock, params)[2]
+
+    def _download(self, sock, name, block, size=None):
+        """Download a block the way STEP 7 does; return the error code."""
+        error = self._request_download(sock, name, size or len(block))
+        if error:
+            return error
+        while True:
+            pdu_type, ref, _, params, _ = self._recv_s7(sock)
+            self.assertEqual((pdu_type, params[8:]), (1, b"\x09" + name))
+            if params[0] == 0x1C:
+                self._send_ack_data(sock, ref, b"\x1c")
+                return 0
+            self.assertEqual(params[:8], b"\x1b" + bytes(7))
+            chunk, block = block[:200], block[200:]
+            data = pack("!HH", len(chunk), 0x00FB) + chunk
+            self._send_ack_data(sock, ref, b"\x1b" + bytes([bool(block)]), data)
+
+    def _send_ack_data(self, sock, ref, params, data=b"", error=0):
+        header = pack("!BBHHHHH", 0x32, 3, 0, ref, len(params), len(data), error)
+        sock.sendall(self._frame(header + params + data))
+
+    def test_block_lists_and_info(self):
+        self._block_store(
+            blocks=[
+                {"type": "OB", "number": 1, "data": "6500", "name": "MAIN"},
+                {"type": "DB", "number": 1, "size": 16},
+                {"type": "DB", "number": 300, "size": 2},
+            ]
+        )
+        sock = self._handshaked_socket()
+        reply = self._userdata(sock, self.LIST_ALL)
+        self.assertEqual(reply[3].hex(), "000112081283010100000000")
+        # Type order of a CPU 315-2 PN/DP
+        self.assertEqual(
+            reply[4].hex(),
+            "ff09001c30380001304500003043000030410002304200003044000030460000",
+        )
+        data = b"\xff\x09\x00\x02\x30\x41"
+        reply = self._userdata(sock, self.LIST_TYPE, data)
+        self.assertEqual(reply[4].hex(), "ff09000800012205012c2205")
+        reply = self._userdata(sock, self.BLOCK_INFO, b"\xff\x09\x00\x080800001A")
+        info = reply[4]
+        self.assertEqual(len(info), 82)
+        self.assertEqual(info[:12].hex(), "ff09004e0100004a22007070")
+        self.assertEqual(info[15:18], b"\x08\x00\x01")  # OB 1
+        self.assertEqual(info[62:70], b"MAIN\x00\x00\x00\x00")
+        # Refused with the code captured for a missing DB, and for an empty type
+        for params, data, expected in (
+            (self.BLOCK_INFO, b"\xff\x09\x00\x080A00009A", 0xD209),
+            (self.BLOCK_INFO, b"\xff\x09\x00\x080Axxxx9A", 0xD201),
+            (self.LIST_TYPE, b"\xff\x09\x00\x0200", 0xD201),
+            (self.LIST_TYPE, b"\xff\x09\x00\x020C", 0xD20E),
+            (self.LIST_TYPE, b"\xff", 0xD201),
+        ):
+            reply = self._userdata(sock, params, data)
+            self.assertEqual(unpack("!H", reply[3][10:])[0], expected)
+        self._assert_db_read_works(sock)
+        sock.close()
+
+    def test_block_upload(self):
+        self._block_store(blocks=[{"type": "DB", "number": 1, "size": 1000}])
+        sock = self._handshaked_socket()
+        block = self._upload(sock, b"_0A00001A")
+        self.assertEqual(len(block), 36 + 1000 + 36)
+        self.assertEqual(block[:8], b"\x70\x70\x01\x01\x05\x0a\x00\x01")
+        self.assertEqual(unpack("!I", block[8:12])[0], len(block))
+        self.assertEqual(self._upload(sock, b"_0A00002A"), 0xD209)
+        # Captured from a CPU 315-2 PN/DP for a missing OB
+        self.assertEqual(self._upload(sock, b"_0800000A"), 0xD20C)
+        self.assertEqual(self._upload(sock, b"../../etc"), 0xD201)
+        # Upload without a start
+        self.assertEqual(self._job(sock, bytes.fromhex("1e00000000000007"))[2], 0x8401)
+        self._assert_db_read_works(sock)
+        sock.close()
+
+    def test_block_download_is_captured(self):
+        store = self._block_store()
+        sock = self._handshaked_socket()
+        drain_log_queue(self.handle)
+        block = bytes(range(256)) * 3
+        self.assertEqual(self._download(sock, b"_0800001P", block), 0)
+        self.assertEqual(self._upload(sock, b"_0800001A"), block)
+        digest = hashlib.sha256(block).hexdigest()
+        self.assertEqual(store.data_fs.listdir("/"), [digest])
+        self.assertEqual(store.data_fs.readbytes(digest), block)
+        (event,) = [
+            e["data"]
+            for e in drain_log_queue(self.handle)
+            if e["event_type"] == "S7_BLOCK_DOWNLOAD"
+        ]
+        self.assertEqual(
+            (event["block"], event["size"], event["sha256"], event["stored"]),
+            ("OB1", len(block), digest, True),
+        )
+        # The same content again takes no further space
+        self.assertEqual(self._download(sock, b"_0A00007P", block), 0)
+        self.assertEqual(store.data_fs.listdir("/"), [digest])
+        self.assertEqual(store.quota.total_upload_files, 1)
+        # Delete
+        request = bytes.fromhex("28000000000000fd000a0100") + b"0A00007A\x05_DELE"
+        self.assertEqual(self._job(sock, request)[2], 0)
+        self.assertEqual(self._job(sock, request)[2], 0xD209)
+        self.assertEqual(self._upload(sock, b"_0A00007A"), 0xD209)
+        sock.close()
+
+    def test_block_download_limits(self):
+        store = self._block_store(
+            max_upload_size=1000,
+            max_total_upload_size=2500,
+            max_source_upload_size=1500,
+        )
+        sock = self._handshaked_socket()
+        name = b"_0A00001P"
+        self.assertEqual(self._request_download(sock, name, 1001), 0xD20F)
+        self.assertEqual(self._request_download(sock, name, 0), 0xD219)
+        self.assertEqual(self._request_download(sock, b"_0Z00001P", 10), 0xD201)
+        self.assertEqual(self._request_download(sock, b"_0A65536P", 10), 0xD201)
+        self.assertEqual(self._download(sock, name, b"a" * 1000), 0)
+        # Per source, then in total
+        self.assertEqual(self._request_download(sock, name, 501), 0x8301)
+        self.assertEqual(store.capture("192.0.2.1", b"b" * 1000)[1], True)
+        self.assertEqual(store.capture("192.0.2.2", b"c" * 501)[1], False)
+        self.assertEqual(len(store.data_fs.listdir("/")), 2)
+        self._assert_db_read_works(sock)
+        sock.close()
+
+    def test_misbehaving_downloads_are_dropped(self):
+        """Sending more than announced, nothing at all, garbage or an error."""
+        store = self._block_store()
+        too_long = pack("!HH", 200, 0x00FB) + b"x" * 200
+        for params, data, error in (
+            (b"\x1b\x01", too_long, 0),
+            (b"\x1b\x00", too_long, 0),
+            (b"\x1b\x01", b"\x00\x00\x00\xfb", 0),
+            (b"\x1b\x01", b"\x00\x09\x00\xfbx", 0),
+            (b"\x1b", b"", 0),
+            (b"", b"", 0x8500),
+        ):
+            with self.subTest(params=params, data=data[:8], error=error):
+                sock = self._handshaked_socket()
+                self.assertEqual(self._request_download(sock, b"_0A00009P", 100), 0)
+                ref = self._recv_s7(sock)[1]
+                self._send_ack_data(sock, ref, params, data, error)
+                self._assert_db_read_works(sock)
+                sock.close()
+        self.assertEqual(store.data_fs.listdir("/"), [])
+        self.assertIsNone(store.get("A", 9))
+
+    def test_block_store_is_bounded(self):
+        store = self._block_store()
+        for number in range(1000):
+            store.put("A", number, b"x")
+        self.assertEqual(len(store.numbers("A")), MAX_DOWNLOADED_BLOCKS)
+        # Template blocks are not pushed out
+        self.assertEqual(len(store.numbers("8")), 1)

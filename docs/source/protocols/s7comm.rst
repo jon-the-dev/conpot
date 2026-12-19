@@ -20,7 +20,8 @@ start, which is recorded like a warm restart.
 
 The other PI services sent with job ``0x28`` (``_GARB`` compress, ``_MODU`` copy
 RAM to ROM, ``_INSE`` activate block, ``_DELE`` delete block) are acknowledged
-and logged as ``pi_service`` and ``pi_argument``.
+and logged as ``pi_service`` and ``pi_argument``. ``_DELE`` removes the block;
+both block services refuse blocks that do not exist.
 
 Automated tests::
 
@@ -106,6 +107,40 @@ Every password a client sends is decoded and logged as ``S7_PASSWORD`` with
 ``password`` and ``success``. A wrong one gets ``0xD602``, and ``0xD605`` if no
 password is configured (codes by their Siemens text, **unverified**). The level
 shows in SZL ``0x0132`` and ``0x0232``, index 4.
+
+Program blocks
+--------------
+
+Clients can list blocks, read block info, and upload, download and delete
+blocks. ``[[s7comm.blocks]]`` entries in ``s7comm.toml`` seed the CPU; ``data``
+is the MC7 code or DB content in hex, ``size`` makes that many zero bytes::
+
+    [[s7comm.blocks]]
+    type = "OB"
+    number = 1
+    data = "6500"
+    name = "MAIN"
+
+A downloaded block is kept as opaque bytes. It is never executed or parsed, and
+its announced name and length are the only things checked. Each one is logged as
+``S7_BLOCK_DOWNLOAD`` with ``block``, ``size``, ``sha256`` and ``stored``, and
+written to ``data_fs`` under its SHA-256. The same content is stored once. Later
+uploads return it until Conpot restarts; the last 64 downloaded blocks are kept
+in memory.
+
+These keys limit what clients can store. A download over a limit is refused
+before any block data is sent:
+
+* ``data_fs_subdir``: directory in ``data_fs`` (``s7comm``)
+* ``max_upload_size``: largest block in bytes (131072)
+* ``max_total_upload_size``, ``max_upload_files``: total, including earlier runs
+* ``max_source_upload_size``: bytes per source address in one run (4194304)
+
+The message layouts follow captures of S7-300 CPUs, as do the codes ``0xD209``
+(block info of a missing DB) and ``0xD20C`` (upload of a missing OB).
+**Unverified**: the other error codes, and the empty interface section and zero
+checksum of template blocks. Uploading a DB returns its block contents, not the
+memory area that variable reads use.
 
 Refused requests
 ----------------

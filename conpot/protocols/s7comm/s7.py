@@ -12,6 +12,15 @@ from conpot.protocols.s7comm.exceptions import (
     ParseException,
     S7RequestError,
 )
+from conpot.protocols.s7comm.s7_blocks import (
+    BLOCK_TYPES,
+    BlockDownload,
+    BlockUpload,
+    FOOTER_SIZE,
+    HEADER_SIZE,
+    block_label,
+    parse_block_name,
+)
 from conpot.protocols.s7comm.s7_memory_map import (
     AREA_C,
     AREA_T,
@@ -25,8 +34,14 @@ import logging
 logger = logging.getLogger(__name__)
 
 # PI services acknowledged without any effect on the emulated CPU: compress
-# memory, copy RAM to ROM, activate a downloaded block, delete a block.
-_ACKNOWLEDGED_PI_SERVICES = frozenset({b"_GARB", b"_MODU", b"_INSE", b"_DELE"})
+# memory, copy RAM to ROM.
+_ACKNOWLEDGED_PI_SERVICES = frozenset({b"_GARB", b"_MODU"})
+# PI services on blocks: activate after a download, delete
+_BLOCK_PI_SERVICES = frozenset({b"_INSE", b"_DELE"})
+# Upload ID the captured CPU hands out; one upload at a time per connection
+_UPLOAD_ID = pack("!I", 7)
+# Bytes of an upload reply that are not block data: header, parameters, length
+_UPLOAD_OVERHEAD = 18
 # PI-Service object for CPU control, and the start modes accepted in the data.
 _CPU_CONTROL_OBJECT = b"P_PROGRAM"
 _CPU_START_MODES = frozenset(
@@ -55,6 +70,16 @@ ERROR_WRONG_FRAME = 0x8500
 ERROR_SZL_ID = 0xD401
 ERROR_SZL_INDEX = 0xD402
 ERROR_PROTECTED = 0xD241
+ERROR_SEQUENCE = 0x8401
+ERROR_NO_MEMORY = 0x8301
+ERROR_BLOCK_NAME = 0xD201
+# Captured from a CPU 315-2 PN/DP for a missing DB (block info) and a missing
+# OB (upload), snap7_s300_everything.pcapng frames 24 and 44
+ERROR_BLOCK_NOT_FOUND = 0xD209
+ERROR_OB_NOT_FOUND = 0xD20C
+ERROR_NO_BLOCKS = 0xD20E
+ERROR_BLOCK_TOO_LARGE = 0xD20F
+ERROR_BLOCK_LENGTH = 0xD219
 ERROR_PASSWORD_SYNTAX = 0xD601
 ERROR_WRONG_PASSWORD = 0xD602
 ERROR_NO_PASSWORD = 0xD605
@@ -280,12 +305,10 @@ class S7(object):
         self.param_mapping = {
             0x04: ("read", self.request_read_var),
             0x05: ("write", self.request_write_var),
-            0x1A: ("request_download", self.request_not_implemented),
-            0x1B: ("download_block", self.request_not_implemented),
-            0x1C: ("end_download", self.request_not_implemented),
-            0x1D: ("start_upload", self.request_not_implemented),
-            0x1E: ("upload", self.request_not_implemented),
-            0x1F: ("end_upload", self.request_not_implemented),
+            0x1A: ("request_download", self.request_download),
+            0x1D: ("start_upload", self.start_upload),
+            0x1E: ("upload", self.upload_block),
+            0x1F: ("end_upload", self.end_upload),
             0x28: ("plc_control", self.plc_control),
             0x29: ("plc_stop", self.plc_stop_signal),
         }
@@ -309,14 +332,15 @@ class S7(object):
     def respond(self, connection, current_client=None, session=None):
         """Answer this request of an S7Connection.
 
-        :return: (reply packet, refusal). The reply is None for PDU types that
-            are not requests; refusal is the S7RequestError or None.
+        :return: (list of packets to send, refusal). Replies of the client to
+            a job of the CPU may need no packet; refusal is the S7RequestError
+            or None.
         """
         self._session = session
         self._connection = connection
         self.decoded = {"pdu_type": self.pdu_type}
         if self.pdu_type in (PDU_ACK, PDU_ACK_DATA):
-            return None, S7RequestError(0, "reply without a pending request")
+            return self._continue_download()
         is_userdata = self.pdu_type == PDU_USERDATA
         try:
             if self.truncated:
@@ -328,9 +352,12 @@ class S7(object):
             else:
                 raise S7RequestError(ERROR_NOT_IMPLEMENTED, "unknown PDU type")
         except S7RequestError as error:
-            return self._refusal(error), error
+            return [self._refusal(error)], error
         pdu_type = PDU_USERDATA if is_userdata else PDU_ACK_DATA
-        return S7(pdu_type, 0, self.request_id, 0, params, data), None
+        packets = [S7(pdu_type, 0, self.request_id, 0, params, data)]
+        if self.param == 0x1A and not is_userdata:
+            packets.append(self._download_job(0x1B))
+        return packets, None
 
     def _refusal(self, error):
         """Error reply: in the parameters for userdata, in the header for jobs."""
@@ -348,6 +375,9 @@ class S7(object):
         if self.param is None:
             raise S7RequestError(ERROR_WRONG_FRAME, "job without a function code")
         if self.param == 0xF0:
+            if len(self.parameters) != 8:
+                raise S7RequestError(ERROR_WRONG_FRAME, "malformed setup")
+            self._connection.negotiated(unpack("!H", self.parameters[6:8])[0])
             return self.parameters, b""
         required_level = _PROTECTED_JOBS.get(self.param)
         if required_level and not self._connection.may_access(required_level):
@@ -364,14 +394,22 @@ class S7(object):
         group = self.parameters[5] & 0x0F
         subfunction = self.parameters[6]
         self.decoded.update(group=group, subfunction=subfunction)
-        if (group, subfunction) == (0x04, 0x01):
-            return self.request_diagnostics()
-        if (group, subfunction) == (0x05, 0x01):
-            return self.set_password()
-        if (group, subfunction) == (0x05, 0x02):
-            self._connection.lock()
-            return self._userdata_acknowledgement()
-        return self.request_not_implemented()
+        handlers = {
+            (0x03, 0x01): self.list_blocks,
+            (0x03, 0x02): self.list_blocks_of_type,
+            (0x03, 0x03): self.block_info,
+            (0x04, 0x01): self.request_diagnostics,
+            (0x05, 0x01): self.set_password,
+            (0x05, 0x02): self.clear_password,
+        }
+        handler = handlers.get((group, subfunction), self.request_not_implemented)
+        return handler()
+
+    def _userdata_response(self, body):
+        params = _userdata_response_params(
+            self.decoded["group"], self.decoded["subfunction"]
+        )
+        return params, pack("!BBH", S7_ITEM_OK, 0x09, len(body)) + body
 
     def _userdata_acknowledgement(self):
         params = _userdata_response_params(
@@ -396,6 +434,151 @@ class S7(object):
         if not success:
             raise S7RequestError(ERROR_WRONG_PASSWORD, "wrong password")
         return self._userdata_acknowledgement()
+
+    def clear_password(self):
+        self._connection.lock()
+        return self._userdata_acknowledgement()
+
+    def list_blocks(self):
+        """Number of blocks of each type."""
+        store = self._connection.cpu.blocks
+        return self._userdata_response(
+            b"".join(
+                pack("!BcH", 0x30, char.encode(), len(store.numbers(char)))
+                for char in BLOCK_TYPES
+            )
+        )
+
+    def list_blocks_of_type(self):
+        """Number, flags and language of every block of one type."""
+        wanted = self.data[4:].decode("latin-1")
+        if len(wanted) != 2 or wanted[0] != "0" or wanted[1] not in BLOCK_TYPES:
+            raise S7RequestError(ERROR_BLOCK_NAME, "unknown block type")
+        self.decoded["block_type"] = BLOCK_TYPES[wanted[1]]
+        blocks = self._connection.cpu.blocks.numbers(wanted[1])
+        if not blocks:
+            raise S7RequestError(ERROR_NO_BLOCKS, "no blocks of this type")
+        # 0x22: flags of user blocks in the captures
+        return self._userdata_response(
+            b"".join(pack("!HBB", number, 0x22, lang) for number, lang in blocks)
+        )
+
+    def _find_block(self, name):
+        """Return (type, number, data) of a block named by the client."""
+        block_type, number = self._parse_block_name(name)
+        data = self._connection.cpu.blocks.get(block_type, number)
+        if data is None:
+            is_upload_of_ob = block_type == "8" and self.param == 0x1D
+            raise S7RequestError(
+                ERROR_OB_NOT_FOUND if is_upload_of_ob else ERROR_BLOCK_NOT_FOUND,
+                "block not found",
+            )
+        return block_type, number, data
+
+    def _parse_block_name(self, name):
+        parsed = parse_block_name(name)
+        if parsed is None:
+            raise S7RequestError(ERROR_BLOCK_NAME, "malformed block name")
+        self.decoded["block"] = block_label(*parsed)
+        return parsed
+
+    def block_info(self):
+        """Header and footer of a block, after 6 bytes the captured CPU sends."""
+        _, _, data = self._find_block(self.data[4:])
+        header = data[:HEADER_SIZE].ljust(HEADER_SIZE, b"\x00")
+        footer = data[HEADER_SIZE:][-FOOTER_SIZE:].rjust(FOOTER_SIZE, b"\x00")
+        return self._userdata_response(bytes.fromhex("0100004a2200") + header + footer)
+
+    def start_upload(self):
+        """Parameters: function, 7 bytes, name length, name."""
+        _, _, data = self._find_block(self.parameters[9:])
+        self._connection.upload = BlockUpload(data)
+        length = b"%07d" % len(data)
+        return b"\x1d\x00\x01\x00" + _UPLOAD_ID + b"\x07" + length, b""
+
+    def _running_upload(self):
+        if self._connection.upload is None or self.parameters[4:8] != _UPLOAD_ID:
+            raise S7RequestError(ERROR_SEQUENCE, "no such upload")
+        return self._connection.upload
+
+    def upload_block(self):
+        size = self._connection.pdu_size - _UPLOAD_OVERHEAD
+        piece, more = self._running_upload().read(size)
+        if not piece:
+            raise S7RequestError(ERROR_SEQUENCE, "upload is already complete")
+        return bytes([0x1E, more]), pack("!HH", len(piece), 0x00FB) + piece
+
+    def end_upload(self):
+        self._running_upload()
+        self._connection.upload = None
+        return b"\x1f", b""
+
+    def request_download(self):
+        """Check the announced block and make the connection ready for it.
+
+        Parameters: function, 7 bytes, name length, name, size length, '1',
+        load size and MC7 size in 6 digits each.
+        """
+        params = self.parameters
+        name = params[9:18]
+        self._parse_block_name(name)
+        sizes = params[18:]
+        if len(sizes) != 14 or sizes[:2] != b"\r1" or not sizes[2:].isdigit():
+            raise S7RequestError(ERROR_WRONG_FRAME, "malformed block sizes")
+        size = int(sizes[2:8])
+        self.decoded["size"] = size
+        store = self._connection.cpu.blocks
+        if size == 0:
+            raise S7RequestError(ERROR_BLOCK_LENGTH, "empty block")
+        if size > store.quota.max_upload_size:
+            raise S7RequestError(ERROR_BLOCK_TOO_LARGE, "block too large")
+        if size > store.allowance(self._session.source_ip):
+            raise S7RequestError(ERROR_NO_MEMORY, "upload quota reached")
+        self._connection.download = BlockDownload(name, size)
+        return b"\x1a", b""
+
+    def _download_job(self, function):
+        """Job the CPU sends to the client during a download."""
+        download = self._connection.download
+        download.request_id = self._connection.next_request_id()
+        download.function = function
+        params = bytes([function]) + bytes(7) + b"\x09" + download.name
+        return S7(PDU_JOB, 0, download.request_id, 0, params, b"")
+
+    def _continue_download(self):
+        """Handle the client's reply to a job of the CPU."""
+        self.decoded["function"] = self.param
+        download = self._connection.download
+        if download is None or self.request_id != download.request_id:
+            return [], S7RequestError(0, "reply without a pending request")
+        if (
+            self.result_info
+            or self.truncated
+            or self.param != download.function
+            or (self.param == 0x1B and not download.add(self.parameters, self.data))
+        ):
+            self._connection.download = None
+            return [], S7RequestError(0, "download aborted")
+        if self.param == 0x1B:
+            more = self.parameters[1] & 1
+            return [self._download_job(0x1B if more else 0x1C)], None
+        self._connection.download = None
+        self._finish_download(download)
+        return [], None
+
+    def _finish_download(self, download):
+        store = self._connection.cpu.blocks
+        block_type, number = parse_block_name(download.name)
+        digest, stored = store.capture(self._session.source_ip, download.data)
+        if stored:
+            store.put(block_type, number, download.data)
+        self._session.log_event(
+            event_type="S7_BLOCK_DOWNLOAD",
+            block=block_label(block_type, number),
+            size=len(download.data),
+            sha256=digest,
+            stored=stored,
+        )
 
     def request_not_implemented(self):
         raise S7RequestError(
@@ -662,9 +845,22 @@ class S7(object):
             if self._session is not None:
                 self._session.log_event(event_type="PLC_START")
             return b"\x28", b""
+        if service in _BLOCK_PI_SERVICES:
+            self._block_pi_service(service, argument)
+            return b"\x28", b""
         if service in _ACKNOWLEDGED_PI_SERVICES:
             return b"\x28", b""
         return self.request_not_implemented()
+
+    def _block_pi_service(self, service, argument):
+        """Argument: number of blocks, a zero byte, the 8-byte block names."""
+        names = [argument[i : i + 8] for i in range(2, len(argument), 8)]
+        if argument[:2] != bytes([len(names) & 0xFF, 0]) or not names:
+            raise S7RequestError(ERROR_WRONG_FRAME, "malformed block list")
+        for name in names:
+            block_type, number, _ = self._find_block(name)
+            if service == b"_DELE":
+                self._connection.cpu.blocks.delete(block_type, number)
 
     def _parse_pi_service(self):
         """Return (service name, argument) of a PI-Service request.

@@ -5,6 +5,15 @@ port = 10201
 # Called TSAPs that answer: connection type (1 PG, 2 OP, 3 basic), then rack * 32 + slot.
 # Leave out to accept any TSAP.
 tsaps = [0x0102, 0x0202, 0x0302]
+# Blocks that clients download are stored under their SHA-256 in this data_fs directory.
+data_fs_subdir = "s7comm"
+# Largest block in bytes.
+max_upload_size = 131072
+# Total bytes and files stored in data_fs (includes earlier runs).
+max_total_upload_size = 134217728
+max_upload_files = 1000
+# Bytes one source address may store in one run.
+max_source_upload_size = 4194304
 
 [[s7comm.system_status_lists]]
 id = "W#16#xy1C"
@@ -69,3 +78,20 @@ size = 512
 type = "C"
 name = "s7_counters"
 size = 512
+
+# Program blocks. "data" is the MC7 code or DB content in hex; "size" makes zero bytes.
+# 6500 is the instruction BE (block end), so these blocks do nothing.
+[[s7comm.blocks]]
+type = "OB"
+number = 1
+data = "6500"
+
+[[s7comm.blocks]]
+type = "FC"
+number = 1
+data = "6500"
+
+[[s7comm.blocks]]
+type = "DB"
+number = 1
+size = 256

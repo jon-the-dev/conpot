@@ -24,6 +24,7 @@ from conpot.protocols.s7comm.cotp import COTP_ConnectionRequest
 from conpot.protocols.s7comm.cotp import COTP_ConnectionConfirm
 from conpot.protocols.s7comm.exceptions import ParseException
 from conpot.protocols.s7comm.s7 import S7
+from conpot.protocols.s7comm.s7_blocks import S7BlockStore
 from conpot.protocols.s7comm.s7_cpu import S7CPU, S7Connection
 from conpot.protocols.s7comm.s7_memory_map import S7MemoryMap
 import conpot.core as conpot_core
@@ -62,7 +63,14 @@ class S7Server(object):
         # Called TSAPs that answer; empty accepts every TSAP.
         self.tsaps = template.get("tsaps", [])
         protection = template.get("protection", {})
-        self.cpu = S7CPU(protection.get("level", 1), protection.get("password", ""))
+        data_fs = conpot_core.virtualFS.data_fs.makedir(
+            template.get("data_fs_subdir", "s7comm"), recreate=True
+        )
+        self.cpu = S7CPU(
+            protection.get("level", 1),
+            protection.get("password", ""),
+            S7BlockStore(template, data_fs),
+        )
         self.server = None
         S7.ssl_lists = self.ssl_lists
         S7.ssl_versions = self.ssl_versions
@@ -185,14 +193,18 @@ class S7Server(object):
             request.result_info,
             session.id,
         )
-        reply, refusal = request.respond(connection, session.source_ip, session=session)
+        packets, refusal = request.respond(
+            connection, session.source_ip, session=session
+        )
         event = dict(request.decoded, request=_logged_hex(frame))
         if refusal is not None:
             logger.info("S7 request refused: %s. (%s)", refusal, session.id)
             event.update(error=str(refusal), error_code=refusal.error_code)
-        if reply is not None:
-            cotp_reply = COTP_BASE_packet(0xF0, 0x80, reply.pack()).pack()
-            response = TPKT(3, cotp_reply).pack()
+        response = b"".join(
+            TPKT(3, COTP_BASE_packet(0xF0, 0x80, packet.pack()).pack()).pack()
+            for packet in packets
+        )
+        if response:
             sock.sendall(response)
             event["response"] = _logged_hex(response)
         session.log_event(**event)

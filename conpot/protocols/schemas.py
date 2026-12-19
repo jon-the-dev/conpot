@@ -159,6 +159,8 @@ bacnet = Schema(
     }
 )
 
+s7_block_text = And(str, lambda text: text.isascii() and len(text) <= 8)
+
 s7comm = Schema(
     {
         "s7comm": {
@@ -166,6 +168,22 @@ s7comm = Schema(
             "host": str,
             "port": int,
             Optional("tsaps"): [int],
+            Optional("data_fs_subdir"): str,
+            Optional("max_upload_size"): int,
+            Optional("max_total_upload_size"): int,
+            Optional("max_upload_files"): int,
+            Optional("max_source_upload_size"): int,
+            Optional("blocks"): [
+                {
+                    "type": Or("OB", "FB", "FC", "DB", "SDB", "SFC", "SFB"),
+                    "number": And(int, lambda n: 0 <= n <= 65535),
+                    Optional("data"): And(str, bytes.fromhex),
+                    Optional("size"): And(int, lambda n: 0 <= n <= 65535),
+                    Optional("author"): s7_block_text,
+                    Optional("family"): s7_block_text,
+                    Optional("name"): s7_block_text,
+                }
+            ],
             Optional("protection"): {
                 "level": Or(1, 2, 3),
                 Optional("password"): And(str, lambda p: p.isascii() and len(p) <= 8),

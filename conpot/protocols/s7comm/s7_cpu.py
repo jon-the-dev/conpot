@@ -29,6 +29,10 @@ _EVENTS_PG_WARM_RESTART = (
     bytes.fromhex("4302ff68c700000008147714"),
 )
 
+# PDU size of S7-300 CPUs, and the largest one clients ask for
+DEFAULT_PDU_SIZE = 240
+MAX_PDU_SIZE = 960
+
 # Operating modes in SZL 0x0424
 _MODE_STOP = 0x04
 _MODE_RUN = 0x08
@@ -56,7 +60,8 @@ class S7CPU(object):
     Thread safe: every client connection has its own worker thread.
     """
 
-    def __init__(self, protection_level=1, password=""):
+    def __init__(self, protection_level=1, password="", blocks=None):
+        self.blocks = blocks  # S7BlockStore
         self.protection_level = protection_level
         self.password = password
         self._lock = threading.Lock()
@@ -117,6 +122,19 @@ class S7Connection(object):
     def __init__(self, cpu):
         self.cpu = cpu
         self._unlocked = False
+        self.pdu_size = DEFAULT_PDU_SIZE
+        self.upload = None  # BlockUpload
+        self.download = None  # BlockDownload
+        self._request_id = 0
+
+    def next_request_id(self):
+        """ID for a job the CPU sends to the client."""
+        self._request_id = self._request_id % 0xFFFF + 1
+        return self._request_id
+
+    def negotiated(self, pdu_size):
+        """Remember the PDU size, within what S7 devices use."""
+        self.pdu_size = min(max(pdu_size, DEFAULT_PDU_SIZE), MAX_PDU_SIZE)
 
     def may_access(self, required_level):
         """True if functions refused from ``required_level`` on are allowed."""
