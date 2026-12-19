@@ -31,7 +31,7 @@ addr = "22/1/2"
 [[enip.tags]]
 name = "FLOAT"
 type = "REAL"
-size = 4
+size = 1
 value = "0.1"
 addr = "22/1/3"
 
@@ -45,6 +45,6 @@ addr = "22/1/4"
 [[enip.tags]]
 name = "RUN_HOURS"
 type = "DINT"
-size = 4
+size = 1
 value = "1248"
 addr = "22/1/5"
