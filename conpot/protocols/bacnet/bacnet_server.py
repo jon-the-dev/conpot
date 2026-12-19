@@ -21,24 +21,34 @@
 import asyncio
 import logging
 
-from bacpypes3.errors import DecodingError
 from bacpypes3.object import DeviceObject
 
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
 from conpot.protocols.bacnet.bacnet_app import BACnetApp
-from conpot.protocols.bacnet.bacnet_ip import decode_bacnet_ip
+from conpot.protocols.bacnet.bacnet_ip import decode_bacnet_ip, refuse_bbmd_function
 from conpot.utils.asyncio_serve import serve_udp_datagram
 from conpot.utils.networking import get_interface_ip
 
 logger = logging.getLogger(__name__)
+
+# A BACnet/IP datagram is at most 1497 bytes long; log no more than that.
+MAX_LOGGED_BYTES = 1500
+
+
+def _device_name(name):
+    """Resolve a databus key. Templates may also give the name itself."""
+    try:
+        return str(conpot_core.get_databus().get_value(name))
+    except AssertionError, KeyError:
+        return name
 
 
 def build_device_object(template):
     """Build the local device object from a BACnet template dict."""
     device_info = template["device_info"]
     return DeviceObject(
-        objectName=str(device_info["device_name"]),
+        objectName=_device_name(str(device_info["device_name"])),
         objectIdentifier=("device", int(device_info["device_identifier"])),
         maxApduLengthAccepted=int(device_info["max_apdu_length_accepted"]),
         segmentationSupported=str(device_info["segmentation_supported"]),
@@ -84,19 +94,26 @@ class BacnetServer(object):
             "New Bacnet connection from %s:%d. (%s)", address[0], address[1], session.id
         )
         session.log_event(event_type="NEW_CONNECTION")
+        request = data[:MAX_LOGGED_BYTES].hex()
         try:
-            apdu = decode_bacnet_ip(data, address)
-        except DecodingError:
-            logger.warning("DecodingError - BACnet/IP PDU: %s", data.hex())
-            session.log_event(error="DecodingError")
+            refused = refuse_bbmd_function(data)
+            if refused is None:
+                apdu = decode_bacnet_ip(data, address)
+        except Exception as error:
+            logger.warning("Undecodable BACnet/IP datagram (%r): %s", error, request)
+            session.log_event(error="DecodingError", request=request)
             return
-        except Exception:
-            logger.exception("Failed to decode BACnet/IP datagram")
-            return
-        self.bacnet_app.indication(apdu, address, self.thisDevice)
-        # send an appropriate response from BACnet app to the attacker
-        self.bacnet_app.response(self.bacnet_app._response, address)
-        session.log_event(request=data.hex())
+        if refused is not None:
+            decoded, response = refused
+            self.sendto(response, address)
+        else:
+            self.bacnet_app.indication(apdu, address, self.thisDevice)
+            decoded = self.bacnet_app.decoded
+            # send an appropriate response from BACnet app to the attacker
+            response = self.bacnet_app.response(self.bacnet_app._response, address)
+        session.log_event(
+            request=request, response=response.hex() if response else None, **decoded
+        )
         logger.info(
             "Bacnet client disconnected %s:%d. (%s)", address[0], address[1], session.id
         )
