@@ -23,8 +23,8 @@ import conpot.core as conpot_core
 from conpot.protocols.modbus import modbus_server
 from conpot.protocols.modbus.slave import ModbusInvalidRequestError
 from conpot.tests.helpers.modbus_client import (
+    GATEWAY_TARGET_FAILED_TO_RESPOND,
     READ_COILS,
-    SLAVE_DEVICE_FAILURE,
     WRITE_MULTIPLE_COILS,
     ModbusError,
     TcpMaster,
@@ -120,7 +120,9 @@ class TestModbusServer(unittest.TestCase):
                 starting_address=1,
                 quantity_of_x=1,
             )
-        self.assertEqual(cm.exception.get_exception_code(), SLAVE_DEVICE_FAILURE)
+        self.assertEqual(
+            cm.exception.get_exception_code(), GATEWAY_TARGET_FAILED_TO_RESPOND
+        )
 
     def test_modbus_logging(self):
         """

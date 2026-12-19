@@ -18,9 +18,9 @@ from conpot.protocols.modbus import modbus_server
 from conpot.protocols.modbus.slave import MBSlave
 from conpot.protocols.modbus.slave_db import SlaveBase
 from conpot.tests.helpers.modbus_client import (
+    GATEWAY_TARGET_FAILED_TO_RESPOND,
     READ_COILS,
     READ_HOLDING_REGISTERS,
-    SLAVE_DEVICE_FAILURE,
     WRITE_MULTIPLE_COILS,
     WRITE_MULTIPLE_REGISTERS,
     ModbusError,
@@ -226,7 +226,9 @@ class TestModbusInternalSlaves(unittest.TestCase):
                 quantity_of_x=1,
             )
         master.close()
-        self.assertEqual(cm.exception.get_exception_code(), SLAVE_DEVICE_FAILURE)
+        self.assertEqual(
+            cm.exception.get_exception_code(), GATEWAY_TARGET_FAILED_TO_RESPOND
+        )
 
     def test_cpu_state_is_shared_across_unit_ids(self):
         template = _tcp_mode_template()
