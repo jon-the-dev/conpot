@@ -14,11 +14,12 @@ import logging
 
 from dnp3.core.flags import AnalogQuality, BinaryQuality
 from dnp3.database import AnalogInputConfig, BinaryInputConfig, Database, EventClass
-from dnp3.outstation import Outstation, OutstationConfig
+from dnp3.outstation import OutstationConfig
 from dnp3.outstation.config import UnsolicitedConfig
 
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
+from conpot.protocols.dnp3.outstation import ControlOutstation, OutputCommandHandler
 from conpot.protocols.dnp3.session import (
     StreamChannel,
     _is_peer_disconnect,
@@ -35,7 +36,7 @@ class DNP3Server(object):
 
     Conpot owns accept / session / timeouts. dnp3py Outstation owns application
     PDUs. Multiple concurrent clients share one Outstation/Database (same as a
-    real RTU exposing one point table).
+    real RTU exposing one point table). Each client has its own pending select.
     """
 
     def __init__(self, template, template_directory, args):
@@ -51,6 +52,7 @@ class DNP3Server(object):
         unsolicited_enabled = bool(template.get("unsolicited_enabled", False))
 
         self.database = Database()
+        self.command_handler = OutputCommandHandler(self.databus)
         self._configure_points(template)
 
         config = OutstationConfig(
@@ -59,7 +61,12 @@ class DNP3Server(object):
             unsolicited=UnsolicitedConfig(enabled=unsolicited_enabled),
             time_sync_required=False,
         )
-        self.outstation = Outstation(config=config, database=self.database)
+        self.outstation = ControlOutstation(
+            config=config,
+            database=self.database,
+            handler=self.command_handler,
+            device_info=template.get("device_info", {}),
+        )
         logger.info(
             "DNP3 outstation initialized (address=%s, master=%s)",
             outstation_address,
@@ -88,6 +95,16 @@ class DNP3Server(object):
                 quality=AnalogQuality.ONLINE,
             )
             logger.debug("Added analog input %s value=%s", index, value)
+
+        for point in template.get("binary_outputs", []):
+            self.command_handler.add_binary_output(
+                point["index"], point.get("value", False)
+            )
+
+        for point in template.get("analog_outputs", []):
+            self.command_handler.add_analog_output(
+                point["index"], float(point.get("value", 0.0))
+            )
 
         if not template.get("binary_inputs") and not template.get("analog_inputs"):
             self.database.add_binary_input(

@@ -56,6 +56,18 @@ dnp3 = Schema(
                     Optional("value"): Or(int, float),
                 }
             ],
+            Optional("binary_outputs"): [
+                {
+                    "index": int,
+                    Optional("value"): bool,
+                }
+            ],
+            Optional("analog_outputs"): [
+                {
+                    "index": int,
+                    Optional("value"): Or(int, float),
+                }
+            ],
         }
     }
 )

@@ -22,10 +22,11 @@ from dnp3.datalink.builder import (
     build_unconfirmed_user_data,
 )
 from dnp3.datalink.parser import FrameParser
-from dnp3.outstation.outstation import Outstation
 from dnp3.transport.reassembler import Reassembler
 from dnp3.transport.segment import TransportSegment
 from dnp3.transport.segmenter import Segmenter
+
+from conpot.protocols.dnp3.outstation import Association, ControlOutstation
 
 logger = logging.getLogger(__name__)
 
@@ -127,7 +128,7 @@ def _object_groups(app_data: bytes) -> list[int]:
 
 async def run_outstation_session(
     *,
-    outstation: Outstation,
+    outstation: ControlOutstation,
     channel: StreamChannel,
     session,
     stop_event: asyncio.Event | None = None,
@@ -135,7 +136,7 @@ async def run_outstation_session(
     """Drive one client connection through the DNP3 stack.
 
     Args:
-        outstation: Shared dnp3py Outstation (point database + app logic).
+        outstation: Shared ControlOutstation (point database + app logic).
         channel: Stream adapter for this TCP client.
         session: Conpot AttackSession for event logging.
         stop_event: Optional server-wide stop signal.
@@ -146,6 +147,7 @@ async def run_outstation_session(
     outstation_addr = outstation.config.address
     master_addr = outstation.config.master_address
     learned_master_addr = 0
+    association = Association()
 
     try:
         while stop_event is None or not stop_event.is_set():
@@ -238,7 +240,13 @@ async def run_outstation_session(
                     request_raw=app_data.hex(),
                 )
 
-                responses = outstation.process_request(app_data)
+                responses = outstation.process_request(app_data, association)
+                if association.commands:
+                    session.log_event(
+                        event_type="COMMAND",
+                        request=fc_name,
+                        commands=association.commands,
+                    )
                 is_multi = len(responses) > 1
 
                 for i, response in enumerate(responses):
@@ -294,7 +302,7 @@ async def run_outstation_session(
 async def _wait_for_confirm(
     channel: StreamChannel,
     parser: FrameParser,
-    outstation: Outstation,
+    outstation: ControlOutstation,
     outstation_addr: int,
     master_addr: int,
     *,
