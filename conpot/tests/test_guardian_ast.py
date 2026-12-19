@@ -23,8 +23,10 @@ import socket
 import pytest
 
 import conpot.core as conpot_core
+from conpot.protocols import schemas
 from conpot.protocols.guardian_ast.guardian_ast_server import GuardianASTServer
 from conpot.utils.server_tasks import (
+    drain_log_queue,
     get_log_event,
     spawn_test_server,
     teardown_test_server,
@@ -53,6 +55,11 @@ def guardian_ast_server(request):
 
 @pytest.mark.usefixtures("guardian_ast_server")
 class TestGuardianAST(unittest.TestCase):
+
+    def setUp(self):
+        # Renames are shared by all clients and outlive the connection
+        for number, name in enumerate(("SUPER", "UNLEAD", "DIESEL", "PREMIUM"), 1):
+            self.guardian_ast_server.databus.set_value(f"product{number}", name)
 
     def test_I20100(self):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -152,6 +159,54 @@ class TestGuardianAST(unittest.TestCase):
         count = len(re.findall("(?=ULTIMATETEST)", data.decode()))
         self.assertEqual(count, 4)
 
+    def _send(self, *commands):
+        """Send each command on its own connection, return the last reply."""
+        port = self.guardian_ast_server.server.server_port
+        for command in commands:
+            with socket.create_connection(("127.0.0.1", port), timeout=2) as s:
+                s.sendall(command)
+                s.shutdown(socket.SHUT_WR)
+                data = b""
+                while chunk := s.recv(4096):
+                    data += chunk
+        return data
+
+    def test_rename_is_seen_by_the_next_client(self):
+        self.assertEqual(self._send(b"\x01S60203HACKED\r\n"), b"")
+        for report in (b"I20100", b"I20300", b"I20500"):
+            data = self._send(b"\x01" + report + b"\n")
+            self.assertIn(b"HACKED".ljust(22), data)
+            self.assertIn(b"UNLEAD".ljust(22), data)
+            self.assertNotIn(b"DIESEL", data)
+
+    def test_rename_all_with_literal_caret_A(self):
+        self._send(b"^AS60200ALL TANKS\r\n")
+        self.assertEqual(self._send(b"\x01I20100\n").count(b"ALL TANKS".ljust(22)), 4)
+
+    def test_label_is_bounded_and_printable(self):
+        normal = self._send(b"\x01I20100\n")
+        for sent, shown in (
+            (b"A" * 60000, b"A" * 20),
+            (b"\x1b[2J\x00\xff\xfeB\tC\x7f", b"[2JBC"),
+            (b"ONE\r\nTWO", b"ONE"),
+            (b"", b""),
+        ):
+            self.assertEqual(self._send(b"\x01S60201" + sent + b"\r\n"), b"")
+            data = self._send(b"\x01I20100\n")
+            self.assertIn(b"\n  1  " + shown.ljust(22), data)
+            self.assertEqual(len(data), len(normal))
+
+    def test_rename_of_unknown_tank(self):
+        self.assertEqual(self._send(b"\x01S60205NAME\n"), b"9999FF1B\n")
+
+    def test_rename_is_logged_decoded(self):
+        drain_log_queue(self.server_handle)
+        self._send(b"\x01S60202\x1bNAME\r\n")
+        events = drain_log_queue(self.server_handle)
+        renames = [e for e in events if e["event_type"] == "AST S60202"]
+        self.assertEqual([e["data"]["label"] for e in renames], ["NAME"])
+        self.assertEqual(renames[0]["request"], b"\x01S60202\x1bNAME\r\n")
+
     def _connection_lost(self, timeout=3.0):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
@@ -186,3 +241,36 @@ class TestGuardianAST(unittest.TestCase):
             self.assertTrue(self._connection_lost())
         finally:
             s.close()
+
+
+@pytest.mark.parametrize(
+    "station, time_format, banner",
+    [
+        ("STATION A", None, rb"\d\d/\d\d/\d{4} \d\d:\d\d\n+STATION A\n"),
+        (
+            "DEPOT 7",
+            "%b %d, %Y %H:%M",
+            rb"[A-Z][a-z]{2} \d\d, \d{4} [\d:]{5}\n+DEPOT 7\n",
+        ),
+    ],
+)
+def test_banner_comes_from_the_template(station, time_format, banner):
+    template = {"enabled": True, "host": "127.0.0.1", "port": 0}
+    if time_format:
+        template["time_format"] = time_format
+    schemas.guardian_ast.validate({"guardian_ast": template})
+
+    server, handle = spawn_test_server(
+        lambda **kwargs: GuardianASTServer(**{**kwargs, "template": template}),
+        "guardian_ast",
+        "guardian_ast",
+    )
+    try:
+        server.databus.set_value("station_name", station)
+        for report in (b"I20100", b"I20200", b"I20300", b"I20400", b"I20500"):
+            address = ("127.0.0.1", server.server.server_port)
+            with socket.create_connection(address, timeout=2) as s:
+                s.sendall(b"\x01" + report + b"\n")
+                assert re.match(rb"\n" + report + rb"\n" + banner, s.recv(4096))
+    finally:
+        teardown_test_server(server, handle)

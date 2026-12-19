@@ -22,6 +22,7 @@ guardian_ast = Schema(
             "enabled": bool,
             "host": str,
             "port": int,
+            Optional("time_format"): str,
             Optional("device_info"): {
                 Optional("vendor_name"): str,
                 Optional("product_code"): str,

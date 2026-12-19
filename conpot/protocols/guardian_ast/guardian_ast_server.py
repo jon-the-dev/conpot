@@ -36,12 +36,24 @@ logger = logging.getLogger(__name__)
 # FF1B is the checksum for the 9999
 AST_ERROR = "9999FF1B\n"
 
+# Width of the product column in the reports
+LABEL_WIDTH = 22
+
+
+def clean_label(data):
+    """Return a product label from a rename command, printable and bounded."""
+    line = data.split(b"\n")[0].split(b"\r")[0]
+    label = "".join(chr(byte) for byte in line if 0x20 <= byte < 0x7F)
+    # A longer label is cut to 20 characters to keep a gap before the next column
+    return label if len(label) <= LABEL_WIDTH else label[:20]
+
 
 @conpot_protocol
 class GuardianASTServer(object):
     def __init__(self, template, template_directory, args):
-        # template is a dict from guardian_ast.toml (listen/device_info only;
-        # tank state comes from the databus).
+        # template is a dict from guardian_ast.toml (listen/device_info/time_format
+        # only; tank state comes from the databus).
+        self.time_format = template.get("time_format", "%m/%d/%Y %H:%M")
         self.timeout = 5
         self.server = None
         self.databus = conpot_core.get_databus()
@@ -67,12 +79,10 @@ class GuardianASTServer(object):
         current_time = datetime.datetime.utcnow()
         fill_start = self.fill_offset_time - datetime.timedelta(minutes=313)
         fill_stop = self.fill_offset_time - datetime.timedelta(minutes=303)
-        # Default Product names, change based off country needs
-        product1 = self.databus.get_value("product1").ljust(22)
-        product1 = self.databus.get_value("product1").ljust(22)
-        product2 = self.databus.get_value("product2").ljust(22)
-        product3 = self.databus.get_value("product3").ljust(22)
-        product4 = self.databus.get_value("product4").ljust(22)
+
+        # Read on every report, so a rename shows up in sessions already open
+        def product(tank):
+            return self.databus.get_value(f"product{tank}").ljust(LABEL_WIDTH)
 
         # Create random Numbers for the volumes
         #
@@ -116,12 +126,12 @@ class GuardianASTServer(object):
         # This function is to set-up up the message to be sent upon a successful I20100 command being sent
         # The final message is sent with a current date/time stamp inside of the main loop.
         def I20100():
-            ret = "\nI20100\n" + str(current_time.strftime("%m/%d/%Y %H:%M"))
+            ret = "\nI20100\n" + str(current_time.strftime(self.time_format))
             ret += "\n\n" + station + "\n\n\n\nIN-TANK INVENTORY\n\n"
             ret += "TANK PRODUCT             VOLUME TC VOLUME   ULLAGE   HEIGHT    WATER     TEMP"
             ret += (
                 "\n  1  "
-                + product1
+                + product(1)
                 + str(vol1)
                 + "      "
                 + str(vol1tc)
@@ -136,7 +146,7 @@ class GuardianASTServer(object):
             )
             ret += (
                 "\n  2  "
-                + product2
+                + product(2)
                 + str(vol2)
                 + "      "
                 + str(vol2tc)
@@ -151,7 +161,7 @@ class GuardianASTServer(object):
             )
             ret += (
                 "\n  3  "
-                + product3
+                + product(3)
                 + str(vol3)
                 + "      "
                 + str(vol3tc)
@@ -166,7 +176,7 @@ class GuardianASTServer(object):
             )
             ret += (
                 "\n  4  "
-                + product4
+                + product(4)
                 + str(vol4)
                 + "      "
                 + str(vol4tc)
@@ -188,17 +198,17 @@ class GuardianASTServer(object):
         #
         ###########################################################################
         def I20200():
-            ret = "\nI20200\n" + str(current_time.strftime("%m/%d/%Y %H:%M"))
+            ret = "\nI20200\n" + str(current_time.strftime(self.time_format))
             ret += "\n\n" + station + "\n\n\n\nDELIVERY REPORT\n\n"
             ret += (
                 "T 1:"
-                + product1
+                + product(1)
                 + "\nINCREASE   DATE / TIME             GALLONS TC GALLONS WATER  TEMP DEG F  HEIGHT\n\n"
             )
 
             ret += (
                 "      END: "
-                + str(fill_stop.strftime("%m/%d/%Y %H:%M"))
+                + str(fill_stop.strftime(self.time_format))
                 + "         "
                 + str(vol1 + 300)
                 + "       "
@@ -213,7 +223,7 @@ class GuardianASTServer(object):
             )
             ret += (
                 "    START: "
-                + str(fill_start.strftime("%m/%d/%Y %H:%M"))
+                + str(fill_start.strftime(self.time_format))
                 + "         "
                 + str(vol1 - 300)
                 + "       "
@@ -241,26 +251,26 @@ class GuardianASTServer(object):
         #
         ###########################################################################
         def I20300():
-            ret = "\nI20300\n" + str(current_time.strftime("%m/%d/%Y %H:%M"))
+            ret = "\nI20300\n" + str(current_time.strftime(self.time_format))
             ret += "\n\n" + station + "\n\n\n"
             ret += (
                 "TANK 1    "
-                + product1
+                + product(1)
                 + "\n    TEST STATUS: OFF\nLEAK DATA NOT AVAILABLE ON THIS TANK\n\n"
             )
             ret += (
                 "TANK 2    "
-                + product2
+                + product(2)
                 + "\n    TEST STATUS: OFF\nLEAK DATA NOT AVAILABLE ON THIS TANK\n\n"
             )
             ret += (
                 "TANK 3    "
-                + product3
+                + product(3)
                 + "\n    TEST STATUS: OFF\nLEAK DATA NOT AVAILABLE ON THIS TANK\n\n"
             )
             ret += (
                 "TANK 4    "
-                + product4
+                + product(4)
                 + "\n    TEST STATUS: OFF\nLEAK DATA NOT AVAILABLE ON THIS TANK\n\n"
             )
             return ret
@@ -270,11 +280,13 @@ class GuardianASTServer(object):
         # but can always add more if needed
         ###########################################################################
         def I20400():
-            ret = "\nI20400\n" + str(current_time.strftime("%m/%d/%Y %H:%M"))
+            ret = "\nI20400\n" + str(current_time.strftime(self.time_format))
             ret += "\n\n" + station + "\n\n\n\nSHIFT REPORT\n\n"
             ret += "SHIFT 1 TIME: 12:00 AM\n\nTANK PRODUCT\n\n"
             ret += (
-                "  1  " + product1 + " VOLUME TC VOLUME  ULLAGE  HEIGHT  WATER   TEMP\n"
+                "  1  "
+                + product(1)
+                + " VOLUME TC VOLUME  ULLAGE  HEIGHT  WATER   TEMP\n"
             )
             ret += (
                 "SHIFT  1 STARTING VALUES      "
@@ -314,14 +326,14 @@ class GuardianASTServer(object):
         # I20500 In-Tank Status Report
         ###########################################################################
         def I20500():
-            ret = "\nI20500\n" + str(current_time.strftime("%m/%d/%Y %H:%M"))
+            ret = "\nI20500\n" + str(current_time.strftime(self.time_format))
             ret += "\n\n\n" + station + "\n\n\n"
             ret += "TANK   PRODUCT                 STATUS\n\n"
-            ret += "  1    " + product1 + "  NORMAL\n\n"
-            ret += "  2    " + product2 + "  HIGH WATER ALARM\n"
+            ret += "  1    " + product(1) + "  NORMAL\n\n"
+            ret += "  2    " + product(2) + "  HIGH WATER ALARM\n"
             ret += "                               HIGH WATER WARNING\n\n"
-            ret += "  3    " + product3 + "  NORMAL\n\n"
-            ret += "  4    " + product4 + "  NORMAL\n\n"
+            ret += "  3    " + product(3) + "  NORMAL\n\n"
+            ret += "  4    " + product(4) + "  NORMAL\n\n"
             return ret
 
         try:
@@ -373,6 +385,7 @@ class GuardianASTServer(object):
                         "I20500": I20500,
                     }
                     response = None
+                    decoded = {}
                     if cmd in cmds:
                         logger.info(
                             "%s command attempt %s:%d. (%s)",
@@ -383,119 +396,18 @@ class GuardianASTServer(object):
                         )
                         response = cmds[cmd]()
                     elif cmd.startswith("S6020"):
-                        # change the tank name
-                        if cmd.startswith("S60201"):
-                            # split string into two, the command, and the data
-                            TEMP = request.split(b"S60201")
-                            # if length is less than two, print error
-                            if len(TEMP) < 2:
-                                response = AST_ERROR
-                            # Else the command was entered correctly and continue
-                            else:
-                                # Strip off the carrage returns and new lines
-                                TEMP1 = TEMP[1].rstrip(b"\r\n").decode()
-                                # if Length is less than 22
-                                if len(TEMP1) < 22:
-                                    # pad the result to have 22 chars
-                                    product1 = TEMP1.ljust(22)
-                                elif len(TEMP1) > 22:
-                                    # else only print 22 chars if the result was longer
-                                    product1 = TEMP1[:20] + "  "
-                                else:
-                                    # else it fits fine (22 chars)
-                                    product1 = TEMP1
+                        if cmd in ("S60200", "S60201", "S60202", "S60203", "S60204"):
+                            name = request.partition(cmd.encode())[2]
+                            label = clean_label(name)
+                            decoded["label"] = label
+                            # Tank 0 renames every tank
+                            tanks = range(1, 5) if cmd[5] == "0" else cmd[5]
+                            for tank in tanks:
+                                self.databus.set_value(f"product{tank}", label)
                             logger.info(
-                                "S60201: %s command attempt %s:%d. (%s)",
-                                TEMP1,
-                                addr[0],
-                                addr[1],
-                                session.id,
-                            )
-                        # Follows format for S60201 for comments
-                        elif cmd.startswith("S60202"):
-                            TEMP = request.split(b"S60202")
-                            if len(TEMP) < 2:
-                                response = AST_ERROR
-                            else:
-                                TEMP1 = TEMP[1].rstrip(b"\r\n").decode()
-                                if len(TEMP1) < 22:
-                                    product2 = TEMP1.ljust(22)
-                                elif len(TEMP1) > 22:
-                                    product2 = TEMP1[:20] + "  "
-                                else:
-                                    product2 = TEMP1
-                            logger.info(
-                                "S60202: %s command attempt %s:%d. (%s)",
-                                TEMP1,
-                                addr[0],
-                                addr[1],
-                                session.id,
-                            )
-                        # Follows format for S60201 for comments
-                        elif cmd.startswith("S60203"):
-                            TEMP = request.split(b"S60203")
-                            if len(TEMP) < 2:
-                                response = AST_ERROR
-                            else:
-                                TEMP1 = TEMP[1].rstrip(b"\r\n").decode()
-                                if len(TEMP1) < 22:
-                                    product3 = TEMP1.ljust(22)
-                                elif len(TEMP1) > 22:
-                                    product3 = TEMP1[:20] + "  "
-                                else:
-                                    product3 = TEMP1
-                            logger.info(
-                                "S60203: %s command attempt %s:%d. (%s)",
-                                TEMP1,
-                                addr[0],
-                                addr[1],
-                                session.id,
-                            )
-                        # Follows format for S60201 for comments
-                        elif cmd.startswith("S60204"):
-                            TEMP = request.split(b"S60204")
-                            if len(TEMP) < 2:
-                                response = AST_ERROR
-                            else:
-                                TEMP1 = TEMP[1].rstrip(b"\r\n").decode()
-                                if len(TEMP1) < 22:
-                                    product4 = TEMP1.ljust(22)
-                                elif len(TEMP1) > 22:
-                                    product4 = TEMP1[:20] + "  "
-                                else:
-                                    product4 = TEMP1
-                            logger.info(
-                                "S60204: %s command attempt %s:%d. (%s)",
-                                TEMP1,
-                                addr[0],
-                                addr[1],
-                                session.id,
-                            )
-                        # Follows format for S60201 for comments
-                        elif cmd.startswith("S60200"):
-                            TEMP = request.split(b"S60200")
-                            if len(TEMP) < 2:
-                                response = AST_ERROR
-                            else:
-                                TEMP1 = TEMP[1].rstrip(b"\r\n").decode()
-                                if len(TEMP1) < 22:
-                                    product1 = TEMP1.ljust(22)
-                                    product2 = TEMP1.ljust(22)
-                                    product3 = TEMP1.ljust(22)
-                                    product4 = TEMP1.ljust(22)
-                                elif len(TEMP1) > 22:
-                                    product1 = TEMP1[:20] + "  "
-                                    product2 = TEMP1[:20] + "  "
-                                    product3 = TEMP1[:20] + "  "
-                                    product4 = TEMP1[:20] + "  "
-                                else:
-                                    product1 = TEMP1
-                                    product2 = TEMP1
-                                    product3 = TEMP1
-                                    product4 = TEMP1
-                            logger.info(
-                                "S60200: %s command attempt %s:%d. (%s)",
-                                TEMP1,
+                                "%s: %s command attempt %s:%d. (%s)",
+                                cmd,
+                                label,
                                 addr[0],
                                 addr[1],
                                 session.id,
@@ -518,6 +430,7 @@ class GuardianASTServer(object):
                         event_type="AST {0}".format(cmd),
                         request=request,
                         response=response,
+                        **decoded,
                     )
                 except socket.timeout:
                     logger.debug(
