@@ -23,6 +23,9 @@ is served from the template.
 * ``serial`` — unit id ``0`` is treated as a serial-line broadcast (no
   response); ids ``1``–``247`` address internal slaves.
 
+In both modes a request for a unit id that isn't configured gets exception
+``0x0B`` (gateway target device failed to respond).
+
 A binary output block has the type ``COILS``, binary input blocks
 ``DISCRETE_INPUTS``. ``ANALOG_INPUTS`` and ``HOLDING_REGISTERS`` hold 16-bit
 register values. You define the starting address and size.
@@ -74,6 +77,49 @@ Example with several internal slaves (each ``id`` is a distinct unit id):
     [[modbus.slaves]]
     id = 255
     blocks = [] # conventional Modbus/TCP "this device" unit id
+
+Function codes
+--------------
+
+Conpot answers functions 1 to 6, 8, 15, 16, 17, 22, 23 and 43. UMAS (90) is
+optional, see below. Everything else gets an illegal-function exception.
+
+Report Server ID (17) returns the server id, the run status and any additional
+data. The id defaults to the unit id and the additional data to nothing. Set
+both as hexadecimal strings, under ``[modbus.device_info]`` for all units or in a
+``[[modbus.slaves]]`` table for one:
+
+.. code-block:: toml
+
+    [modbus.device_info]
+    ReportSlaveId = "09"
+    ReportSlaveIdAdditionalData = "4d333430"
+
+Mask Write Register (22) and Read/Write Multiple Registers (23) work on
+``HOLDING_REGISTERS`` blocks. Function 23 writes before it reads, and writes
+nothing if either address range is invalid.
+
+Diagnostics (8) supports these sub-functions:
+
+* ``0`` echoes the query data.
+* ``1`` (restart communications) clears the unit's counters. Nothing is
+  restarted and the connection stays open.
+* ``4`` (force listen only) silences the unit, but only on the connection that
+  asked for it. The unit ignores everything on that connection, without a reply,
+  until sub-function ``1`` arrives. Other connections are not affected. A real
+  device would stay silent for every client.
+* ``10`` clears the counters and ``20`` clears the overrun counter.
+* ``11`` to ``18`` return the counters. They are kept per unit, shared by all
+  clients, and include the request that reads them. The CRC error, NAK, busy and
+  overrun counters are always zero.
+
+Sub-functions ``2`` and ``3`` return an illegal-function exception. The Modbus
+specification defines function 8 for serial lines only; Conpot answers it in
+both modes.
+
+Log events for functions 8, 22 and 23 carry the decoded fields, for example
+``sub_function`` or ``write_values``. ``listen_only`` is set on requests that got
+no reply because of sub-function ``4``.
 
 Schneider UMAS (function 90)
 ----------------------------

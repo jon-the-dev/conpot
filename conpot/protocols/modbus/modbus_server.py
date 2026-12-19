@@ -101,6 +101,8 @@ class ModbusServer(object):
             session.id,
         )
         session.log_event(event_type="NEW_CONNECTION")
+        # Unit ids this client has put in Listen Only Mode (function 8).
+        listen_only = set()
 
         try:
             while True:
@@ -203,7 +205,7 @@ class ModbusServer(object):
 
                 try:
                     response, logdata = self._databank.handle_request(
-                        request, self.mode
+                        request, self.mode, listen_only
                     )
                 except ModbusInvalidRequestError as exc:
                     logger.info(
@@ -233,7 +235,7 @@ class ModbusServer(object):
                 if response:
                     sock.sendall(response)
                     logger.info("Modbus response sent to %s", address[0])
-                else:
+                elif not logdata.get("listen_only"):
                     # response is None for a serial broadcast (slave id 0) and
                     # for frames we refuse to answer (empty PDU, bad address).
                     if (self.mode == "serial") and (logdata["slave_id"] == 0):

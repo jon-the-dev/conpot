@@ -15,10 +15,13 @@ from pymodbus.pdu.bit_message import (
     WriteSingleCoilResponse,
 )
 from pymodbus.pdu.register_message import (
+    MaskWriteRegisterRequest,
     ReadHoldingRegistersRequest,
     ReadHoldingRegistersResponse,
     ReadInputRegistersRequest,
     ReadInputRegistersResponse,
+    ReadWriteMultipleRegistersRequest,
+    ReadWriteMultipleRegistersResponse,
     WriteMultipleRegistersRequest,
     WriteMultipleRegistersResponse,
     WriteSingleRegisterRequest,
@@ -46,6 +49,7 @@ _READ_BIT_LIMIT = 2000
 _READ_REGISTER_LIMIT = 125
 _WRITE_COIL_LIMIT = 1968
 _WRITE_REGISTER_LIMIT = 123
+_READ_WRITE_REGISTER_LIMIT = 121
 
 _BROADCAST_FUNCTIONS = (
     WriteSingleCoilRequest.function_code,
@@ -53,6 +57,28 @@ _BROADCAST_FUNCTIONS = (
     WriteMultipleCoilsRequest.function_code,
     WriteMultipleRegistersRequest.function_code,
 )
+
+# Diagnostics (function 8) sub-functions, Modbus Application Protocol V1.1b3
+# section 6.8.1. Return Diagnostic Register (2) and Change ASCII Input Delimiter
+# (3) are refused: the register's contents are device specific and Modbus/TCP
+# has no ASCII framing.
+_DIAGNOSTICS = 0x08
+_DIAG_RETURN_QUERY_DATA = 0x00
+_DIAG_RESTART = 0x01
+_DIAG_FORCE_LISTEN_ONLY = 0x04
+_DIAG_CLEAR_COUNTERS = 0x0A
+_DIAG_CLEAR_OVERRUN = 0x14
+# Counters, keyed by the sub-function that returns them. TCP has no CRC errors
+# or character overruns, and Conpot never answers NAK or busy, so 0x0C, 0x10,
+# 0x11 and 0x12 stay at zero.
+BUS_MESSAGES = 0x0B
+EXCEPTIONS = 0x0D
+SERVER_MESSAGES = 0x0E
+NO_RESPONSES = 0x0F
+_DIAG_COUNTERS = tuple(range(0x0B, 0x13))
+
+RESTART_REQUESTS = (b"\x08\x00\x01\x00\x00", b"\x08\x00\x01\xff\x00")
+FORCE_LISTEN_ONLY_REQUEST = b"\x08\x00\x04\x00\x00"
 
 # Importing the message modules registers their PDUs on DecodePDU.
 _DECODER = DecodePDU(True)
@@ -108,6 +134,8 @@ class MBSlave(object):
         self.function_code = None
         self.event_type = None
         self._running = True
+        self._lock = threading.Lock()
+        self._counters = dict.fromkeys(_DIAG_COUNTERS, 0)
         self._umas_enabled = bool(template.get("umas_enabled", False))
         self._cpu_state_key = template.get("umas_cpu_state_key")
         self._cpu_state = cpu_state
@@ -163,6 +191,12 @@ class MBSlave(object):
             raise ValueError("ReportSlaveId must contain exactly one byte")
         return identifier
 
+    def count(self, *counters):
+        """Increment diagnostics counters, which are 16 bits wide on the wire."""
+        with self._lock:
+            for counter in counters:
+                self._counters[counter] = (self._counters[counter] + 1) & 0xFFFF
+
     def add_block(self, block_name, block_type, starting_address, size, content=None):
         """Add a block whose values live under databus key ``content``.
 
@@ -195,7 +229,10 @@ class MBSlave(object):
         self._memory[block_type].insert(index, block)
 
     def handle_request(self, request_pdu, broadcast=False):
-        """Return a response PDU, or None when a broadcast must stay silent."""
+        """Return a response PDU, or None when the request must stay unanswered.
+
+        That is the case for broadcasts and for Force Listen Only Mode.
+        """
         logger.debug("Slave (ID: %d) is handling request", self._id)
         if not request_pdu:
             raise ModbusInvalidRequestError("Request PDU is empty")
@@ -209,6 +246,8 @@ class MBSlave(object):
 
         if self.function_code == _UMAS_FUNCTION and self._umas_enabled:
             response = self._umas(request_pdu)
+        elif self.function_code == _DIAGNOSTICS:
+            response = self._diagnostics(request_pdu)
         elif self.function_code == 0x11:
             response = self._report_slave_id()
         elif self.function_code == 0x2B:
@@ -241,6 +280,10 @@ class MBSlave(object):
             return self._write_multiple_coils(pdu, request_pdu)
         if isinstance(pdu, WriteMultipleRegistersRequest):
             return self._write_multiple_registers(pdu)
+        if isinstance(pdu, MaskWriteRegisterRequest):
+            return self._mask_write_register(pdu, request_pdu)
+        if isinstance(pdu, ReadWriteMultipleRegistersRequest):
+            return self._read_write_registers(pdu, request_pdu)
         return _exception_pdu(self.function_code, ExcCodes.ILLEGAL_FUNCTION)
 
     def _read_bits(self, pdu):
@@ -338,6 +381,74 @@ class MBSlave(object):
         response = WriteMultipleRegistersResponse(address=pdu.address, count=pdu.count)
         return _success_pdu(response)
 
+    def _mask_write_register(self, pdu, request_pdu):
+        if len(request_pdu) != 7:
+            return _exception_pdu(pdu.function_code, ExcCodes.ILLEGAL_VALUE)
+        found = self._block_and_offset(BLOCK_TYPES["HOLDING_REGISTERS"], pdu.address, 1)
+        if found is None:
+            return _exception_pdu(pdu.function_code, ExcCodes.ILLEGAL_ADDRESS)
+        block, offset = found
+        with self._lock:
+            current = int(block.get_values(offset, 1)[0])
+            result = (current & pdu.and_mask) | (pdu.or_mask & ~pdu.and_mask)
+            block.set_values(offset, [result])
+        return request_pdu
+
+    def _read_write_registers(self, pdu, request_pdu):
+        if (
+            not 1 <= pdu.read_count <= _READ_REGISTER_LIMIT
+            or not 1 <= pdu.write_count <= _READ_WRITE_REGISTER_LIMIT
+            or pdu.write_byte_count != pdu.write_count * 2
+            or len(request_pdu) != 10 + pdu.write_byte_count
+        ):
+            return _exception_pdu(pdu.function_code, ExcCodes.ILLEGAL_VALUE)
+        holding = BLOCK_TYPES["HOLDING_REGISTERS"]
+        source = self._block_and_offset(holding, pdu.read_address, pdu.read_count)
+        target = self._block_and_offset(holding, pdu.write_address, pdu.write_count)
+        if source is None or target is None:
+            return _exception_pdu(pdu.function_code, ExcCodes.ILLEGAL_ADDRESS)
+        # The specification performs the write before the read.
+        with self._lock:
+            target[0].set_values(target[1], pdu.write_registers)
+            values = source[0].get_values(source[1], pdu.read_count)
+        response = ReadWriteMultipleRegistersResponse(
+            registers=[int(value) for value in values]
+        )
+        return _success_pdu(response)
+
+    def _diagnostics(self, request_pdu):
+        """Answer Diagnostics (function 8). Nothing here touches the server.
+
+        SlaveBase keeps Listen Only Mode, because it is scoped to a connection.
+        """
+        if len(request_pdu) < 3:
+            return _exception_pdu(_DIAGNOSTICS, ExcCodes.ILLEGAL_VALUE)
+        sub_function = int.from_bytes(request_pdu[1:3], "big")
+        data = request_pdu[3:]
+        if sub_function == _DIAG_RETURN_QUERY_DATA:
+            valid = len(data) > 0 and len(data) % 2 == 0
+        elif sub_function == _DIAG_RESTART:
+            valid = request_pdu in RESTART_REQUESTS
+        elif sub_function in _DIAG_COUNTERS or sub_function in (
+            _DIAG_FORCE_LISTEN_ONLY,
+            _DIAG_CLEAR_COUNTERS,
+            _DIAG_CLEAR_OVERRUN,
+        ):
+            valid = data == b"\x00\x00"
+        else:
+            return _exception_pdu(_DIAGNOSTICS, ExcCodes.ILLEGAL_FUNCTION)
+        if not valid:
+            return _exception_pdu(_DIAGNOSTICS, ExcCodes.ILLEGAL_VALUE)
+
+        if sub_function == _DIAG_FORCE_LISTEN_ONLY:
+            return None
+        with self._lock:
+            if sub_function in _DIAG_COUNTERS:
+                return request_pdu[:3] + struct.pack(">H", self._counters[sub_function])
+            if sub_function in (_DIAG_RESTART, _DIAG_CLEAR_COUNTERS):
+                self._counters = dict.fromkeys(_DIAG_COUNTERS, 0)
+        return request_pdu
+
     def _block_and_offset(self, block_type, address, length):
         for block in self._memory[block_type]:
             if address >= block.starting_address:
@@ -406,6 +517,28 @@ class MBSlave(object):
             response += struct.pack(">B", len(device_info[object_id]))
             response += str_to_bytes(device_info[object_id])
         return response
+
+
+def decode_for_log(request_pdu):
+    """Return the decoded fields of a function 8, 22 or 23 request."""
+    function_code = request_pdu[0]
+    if function_code == _DIAGNOSTICS and len(request_pdu) >= 3:
+        return {"sub_function": int.from_bytes(request_pdu[1:3], "big")}
+    if function_code == MaskWriteRegisterRequest.function_code:
+        if len(request_pdu) == 7:
+            fields = struct.unpack(">HHH", request_pdu[1:])
+            return dict(zip(("address", "and_mask", "or_mask"), fields))
+    if function_code == ReadWriteMultipleRegistersRequest.function_code:
+        values = request_pdu[10:]
+        if len(request_pdu) >= 10 and len(values) % 2 == 0:
+            fields = struct.unpack(">HHHH", request_pdu[1:9])
+            names = ("read_address", "read_count", "write_address", "write_count")
+            decoded = dict(zip(names, fields))
+            decoded["write_values"] = list(
+                struct.unpack(">%dH" % (len(values) // 2), values)
+            )
+            return decoded
+    return {}
 
 
 def _exception_pdu(function_code, code):
