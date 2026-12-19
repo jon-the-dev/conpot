@@ -7,7 +7,11 @@ from struct import pack, unpack
 
 import struct
 import conpot.core as conpot_core
-from conpot.protocols.s7comm.exceptions import AssembleException, ParseException
+from conpot.protocols.s7comm.exceptions import (
+    AssembleException,
+    ParseException,
+    S7RequestError,
+)
 from conpot.protocols.s7comm.s7_memory_map import S7AddressError, S7MemoryMap
 from conpot.utils.networking import str_to_bytes
 import logging
@@ -26,6 +30,22 @@ _CPU_START_MODES = frozenset(
         b"HOT_START",
     }
 )
+
+# S7 PDU types (ROSCTR)
+PDU_JOB = 1
+PDU_ACK = 2
+PDU_ACK_DATA = 3
+PDU_USERDATA = 7
+
+# Error codes, named after Siemens' texts as listed by Wireshark's S7comm
+# dissector. ERROR_SZL_INDEX is what a CPU 315-2 PN/DP sends for an index it
+# does not know (github.com/gymgit/s7-pcaps, tia_s300_goOnline.pcapng frame
+# 198). UNVERIFIED on a real CPU: which of the other codes it picks.
+ERROR_NOT_IMPLEMENTED = 0x8104
+ERROR_WRONG_FRAME = 0x8500
+ERROR_SZL_ID = 0xD401
+ERROR_SZL_INDEX = 0xD402
+
 S7_ITEM_OK = 0xFF
 S7_ITEM_ADDRESS_ERROR = 0x05
 S7_ITEM_NOT_AVAILABLE = 0x0A
@@ -60,8 +80,8 @@ _MODULE_IDENTIFICATION_INDEXES = (1, 6, 7, 0x81)
 _CPU_MODULE_TYPE_CLASS = 0x00C0
 
 
-def _szl_response_params(sequence=0x01):
-    """Userdata parameter block for a Read SZL response (12 bytes).
+def _userdata_response_params(group, subfunction, sequence=0x01, error_code=0x0000):
+    """Userdata parameter block for a response (12 bytes).
 
     The length byte announces 8 trailing bytes, so the data unit reference,
     last-data-unit flag and error code must be present; clients such as
@@ -74,13 +94,17 @@ def _szl_response_params(sequence=0x01):
         0x12,
         0x08,  # length of the parameters that follow
         0x12,  # method: response
-        0x84,  # type 8 (response) | function group 4 (SZL)
-        0x01,  # subfunction: read SZL
+        0x80 | group,  # type 8 (response) | function group
+        subfunction,
         sequence,  # sequence number
         0x00,  # data unit reference number
         0x00,  # last data unit (0x00 = yes)
-        0x0000,  # error code
+        error_code,
     )
+
+
+def _szl_response_params():
+    return _userdata_response_params(0x04, 0x01)
 
 
 def _blank_padded(value, size):
@@ -178,11 +202,12 @@ class S7(object):
         self.parameters = parameters
         self.data = data
         self._session = None
+        # Decoded fields of the request, for the session log
+        self.decoded = {}
 
         # param codes (http://www.bj-ig.de/147.html):
         # maps request types to methods
         self.param_mapping = {
-            0x00: ("diagnostics", self.request_diagnostics),
             0x04: ("read", self.request_read_var),
             0x05: ("write", self.request_write_var),
             0x1A: ("request_download", self.request_not_implemented),
@@ -211,16 +236,68 @@ class S7(object):
         else:
             return 10 + int(self.param_length) + int(self.data_length)
 
-    def handle(self, current_client=None, session=None):
+    def respond(self, current_client=None, session=None):
+        """Answer this request.
+
+        :return: (reply packet, refusal). The reply is None for PDU types that
+            are not requests; refusal is the S7RequestError or None.
+        """
         self._session = session
-        if self.param in self.param_mapping:
-            if self.param == 0x29:
-                return self.param_mapping[self.param][1](current_client)
-            # direct execution to the correct method based on the param
-            return self.param_mapping[self.param][1]()
+        self.decoded = {"pdu_type": self.pdu_type}
+        if self.pdu_type in (PDU_ACK, PDU_ACK_DATA):
+            return None, S7RequestError(0, "reply without a pending request")
+        is_userdata = self.pdu_type == PDU_USERDATA
+        try:
+            if self.truncated:
+                raise S7RequestError(ERROR_WRONG_FRAME, "lengths exceed the frame")
+            if is_userdata:
+                params, data = self._handle_userdata()
+            elif self.pdu_type == PDU_JOB:
+                params, data = self._handle_job(current_client)
+            else:
+                raise S7RequestError(ERROR_NOT_IMPLEMENTED, "unknown PDU type")
+        except S7RequestError as error:
+            return self._refusal(error), error
+        pdu_type = PDU_USERDATA if is_userdata else PDU_ACK_DATA
+        return S7(pdu_type, 0, self.request_id, 0, params, data), None
+
+    def _refusal(self, error):
+        """Error reply: in the parameters for userdata, in the header for jobs."""
+        if self.pdu_type != PDU_USERDATA:
+            return S7(PDU_ACK, 0, self.request_id, error.error_code, b"", b"")
+        params = _userdata_response_params(
+            self.decoded.get("group", 0),
+            self.decoded.get("subfunction", 0),
+            error_code=error.error_code,
+        )
+        return S7(PDU_USERDATA, 0, self.request_id, 0, params, b"\x0a\x00\x00\x00")
+
+    def _handle_job(self, current_client):
+        self.decoded["function"] = self.param
+        if self.param is None:
+            raise S7RequestError(ERROR_WRONG_FRAME, "job without a function code")
+        if self.param == 0xF0:
+            return self.parameters, b""
+        if self.param not in self.param_mapping:
+            return self.request_not_implemented()
+        if self.param == 0x29:
+            return self.plc_stop_signal(current_client)
+        return self.param_mapping[self.param][1]()
+
+    def _handle_userdata(self):
+        if len(self.parameters) < 8:
+            raise S7RequestError(ERROR_WRONG_FRAME, "truncated userdata parameters")
+        group = self.parameters[5] & 0x0F
+        subfunction = self.parameters[6]
+        self.decoded.update(group=group, subfunction=subfunction)
+        if (group, subfunction) == (0x04, 0x01):
+            return self.request_diagnostics()
+        return self.request_not_implemented()
 
     def request_not_implemented(self):
-        raise ParseException("s7comm", "request not implemented in honeypot yet.")
+        raise S7RequestError(
+            ERROR_NOT_IMPLEMENTED, "request not implemented in honeypot yet."
+        )
 
     def _parse_request_items(self):
         """Parse any-type (0x10) request items from the parameter section."""
@@ -228,22 +305,22 @@ class S7(object):
         if not isinstance(params, bytes):
             params = str_to_bytes(params)
         if len(params) < 2:
-            raise ParseException("s7comm", "truncated read/write parameters")
+            raise S7RequestError(ERROR_WRONG_FRAME, "truncated read/write parameters")
         item_count = params[1]
         offset = 2
         items = []
         for _ in range(item_count):
             if offset + 2 > len(params):
-                raise ParseException("s7comm", "truncated request item")
+                raise S7RequestError(ERROR_WRONG_FRAME, "truncated request item")
             spec = params[offset]
             rest_len = params[offset + 1]
             item_end = offset + 2 + rest_len
             if spec != 0x12 or item_end > len(params):
-                raise ParseException("s7comm", "malformed request item")
+                raise S7RequestError(ERROR_WRONG_FRAME, "malformed request item")
             body = params[offset + 2 : item_end]
             if len(body) < 10 or body[0] != 0x10:
-                raise ParseException(
-                    "s7comm", "unsupported or malformed addressing mode"
+                raise S7RequestError(
+                    ERROR_WRONG_FRAME, "unsupported or malformed addressing mode"
                 )
             word_len = body[1]
             count = unpack("!H", body[2:4])[0]
@@ -272,7 +349,7 @@ class S7(object):
         payloads = []
         for i in range(item_count):
             if offset + 4 > len(raw):
-                raise ParseException("s7comm", "truncated write data item")
+                raise S7RequestError(ERROR_WRONG_FRAME, "truncated write data item")
             # return_code (ignored on request), transport_size, length
             transport = raw[offset + 1]
             length_field = unpack("!H", raw[offset + 2 : offset + 4])[0]
@@ -284,7 +361,7 @@ class S7(object):
             data_start = offset + 4
             data_end = data_start + byte_len
             if data_end > len(raw):
-                raise ParseException("s7comm", "truncated write data payload")
+                raise S7RequestError(ERROR_WRONG_FRAME, "truncated write data payload")
             payloads.append(raw[data_start:data_end])
             offset = data_end
             # Pad to even boundary when another item follows
@@ -408,7 +485,11 @@ class S7(object):
 
         if self.pdu_type in (2, 3):
             # type 2 and 3 feature an additional RESULT INFORMATION header
-            self.result_info = unpack("!H", packet[10:12])
+            if len(packet) < 12:
+                raise ParseException(
+                    "s7comm", "malformed fixed packet header structure"
+                )
+            self.result_info = unpack("!H", packet[10:12])[0]
             header_offset = 2
         else:
             header_offset = 0
@@ -425,10 +506,10 @@ class S7(object):
             + self.data_length
         ]
 
-        try:
-            self.param = unpack("!B", self.parameters[:1])[0]
-        except:
-            raise ParseException("s7comm", "invalid packet")
+        self.truncated = (
+            len(packet) < 10 + header_offset + self.param_length + self.data_length
+        )
+        self.param = self.parameters[0] if self.parameters else None
 
         return self
 
@@ -460,49 +541,23 @@ class S7(object):
         return self.request_not_implemented()
 
     def request_diagnostics(self):
-        # semi-check
-        try:
-            unpack("!BBBBBBBB", self.parameters[:8])
-        except struct.error:
-            raise ParseException("s7comm", "malformed SSL/SZL parameter structure")
+        """Read SZL: dispatch on the SZL-ID, or refuse it."""
+        # Return code, transport size, length; then SZL-ID and index. A missing
+        # index reads as 0.
+        if len(self.data) < 4:
+            raise S7RequestError(ERROR_WRONG_FRAME, "malformed SSL/SZL data structure")
+        item = self.data[4 : 4 + unpack("!H", self.data[2:4])[0]]
+        if len(item) < 2:
+            raise S7RequestError(ERROR_WRONG_FRAME, "SSL/SZL request without an ID")
+        data_ssl_id = unpack("!H", item[:2])[0]
+        data_ssl_index = unpack("!H", item[2:4])[0] if len(item) >= 4 else 0
+        self.decoded.update(szl_id=data_ssl_id, szl_index=data_ssl_index)
 
-        chunk = self.data
-        chunk_id = 0
-
-        while chunk:
-            try:
-                ssl_chunk_header = unpack("!BBH", chunk[:4])
-            except struct.error:
-                raise ParseException("s7comm", "malformed SSL/SZL data structure")
-
-            # dissect data blocks
-
-            # data_error_code = ssl_chunk_header[0]
-            # data_data_type = ssl_chunk_header[1]
-            data_next_bytes = ssl_chunk_header[2]
-            item = chunk[4 : 4 + data_next_bytes]
-
-            # SZL-ID needs 2 bytes and the index 2 more; a short item has no
-            # SZL-ID to dispatch on, and a missing index reads as 0.
-            if len(item) < 2:
-                chunk = chunk[4 + data_next_bytes :]
-                chunk_id += 1
-                continue
-            data_ssl_id = unpack("!H", item[:2])[0]
-            data_ssl_index = unpack("!H", item[2:4])[0] if len(item) >= 4 else 0
-
-            # map request ssl to method
-            if hasattr(self, "request_ssl_{0}".format(data_ssl_id)):
-                m = getattr(self, "request_ssl_{0}".format(data_ssl_id))
-                _, params, data = m(data_ssl_index)
-                return params, data
-
-            chunk = chunk[4 + data_next_bytes :]
-            chunk_id += 1
-
-        # No matching SSL/SZL handler — return empty byte payloads (not ints).
-        # Returning ints used to crash S7.__init__ via len(data).
-        return b"", b""
+        handler = getattr(self, "request_ssl_{0}".format(data_ssl_id), None)
+        if handler is None:
+            raise S7RequestError(ERROR_SZL_ID, "unknown SSL/SZL ID")
+        _, params, data = handler(data_ssl_index)
+        return params, data
 
     # W#16#xy11 - module identification
     def _module_identification_record(self, data_ssl_index):
@@ -578,6 +633,8 @@ class S7(object):
             record = self._module_identification_record(index)
             if record is not None:
                 records += record
+        if not records:
+            raise S7RequestError(ERROR_SZL_INDEX, "unknown SSL/SZL index")
         ssl_resp_data = (
             pack(
                 "!HHHH",

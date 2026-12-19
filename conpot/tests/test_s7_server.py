@@ -22,7 +22,11 @@ from struct import pack, unpack
 from conpot.protocols.s7comm.s7 import S7
 from conpot.protocols.s7comm.s7_server import S7Server
 from conpot.tests.helpers import s7comm_client
-from conpot.utils.server_tasks import spawn_test_server, teardown_test_server
+from conpot.utils.server_tasks import (
+    drain_log_queue,
+    spawn_test_server,
+    teardown_test_server,
+)
 
 
 class TestS7Server(unittest.TestCase):
@@ -422,3 +426,128 @@ class TestS7Server(unittest.TestCase):
         self.assertEqual(packet.parameters, b"\x28")
         self.assertTrue(S7.cpu_running)
         con.s.close()
+
+    def _job(self, sock, params, data=b"", ref=0x0B00):
+        """Send an S7 job and return (pdu_type, ref, error, params, data)."""
+        return self._s7_exchange(sock, 1, params, data, ref)
+
+    def _userdata(self, sock, params, data=b"\x0a\x00\x00\x00", ref=0x0B00):
+        return self._s7_exchange(sock, 7, params, data, ref)
+
+    @staticmethod
+    def _frame(s7, eot=0x80):
+        return pack("!BBHBBB", 3, 0, 7 + len(s7), 2, 0xF0, eot) + s7
+
+    @staticmethod
+    def _recv_exact(sock, size):
+        data = b""
+        while len(data) < size:
+            chunk = sock.recv(size - len(data))
+            if not chunk:
+                raise ConnectionError("server closed the connection")
+            data += chunk
+        return data
+
+    def _recv_s7(self, sock):
+        header = self._recv_exact(sock, 4)
+        s7 = self._recv_exact(sock, unpack("!H", header[2:])[0] - 4)[3:]
+        pdu_type, ref, param_len, data_len = unpack("!xBxxHHH", s7[:10])
+        error, start = 0, 10
+        if pdu_type in (2, 3):
+            error, start = unpack("!H", s7[10:12])[0], 12
+        params = s7[start : start + param_len]
+        data = s7[start + param_len :]
+        self.assertEqual(len(data), data_len)
+        return pdu_type, ref, error, params, data
+
+    def _s7_exchange(self, sock, pdu_type, params, data, ref):
+        header = pack("!BBHHHH", 0x32, pdu_type, 0, ref, len(params), len(data))
+        sock.sendall(self._frame(header + params + data))
+        return self._recv_s7(sock)
+
+    def _assert_db_read_works(self, sock):
+        item = s7comm_client.s7._var_item(0x84, 1, 0, 2)
+        reply = self._job(sock, b"\x04\x01" + item, ref=0x7777)
+        self.assertEqual(reply[:4], (3, 0x7777, 0, b"\x04\x01"))
+        self.assertEqual(reply[4][:4], b"\xff\x04\x00\x10")
+
+    def test_unsupported_jobs_get_an_error_and_keep_the_session(self):
+        """Refused jobs are answered with an Ack carrying an error code."""
+        cases = {
+            "unknown function": "aa",
+            "CPU services as a job": "00",
+            "unknown PI service": "28000000000000fd0000055f58595a5a",
+            "malformed PI service": "28000000000000fd00ff",
+            "truncated read": "0401",
+            "read of an unknown item syntax": "040112021000",
+            "no parameters": "",
+        }
+        for name, params in cases.items():
+            with self.subTest(name):
+                sock = self._handshaked_socket()
+                pdu_type, ref, error, _, data = self._job(sock, bytes.fromhex(params))
+                self.assertEqual((pdu_type, ref, data), (2, 0x0B00, b""))
+                self.assertNotEqual(error, 0)
+                self._assert_db_read_works(sock)
+                sock.close()
+
+    def test_unsupported_userdata_gets_an_error_and_keeps_the_session(self):
+        """Refused userdata requests carry the error code in the parameters."""
+        szl = bytes.fromhex
+        cases = {
+            # name: (group/subfunction, data, expected error)
+            "unknown SZL id": ("4401", szl("ff09000499990000"), 0xD401),
+            # A CPU 315-2 PN/DP answers this one with 0xD402.
+            "unknown SZL index": ("4401", szl("ff09000401115050"), 0xD402),
+            "unknown SZL subfunction": ("447f", szl("0a000000"), 0x8104),
+            "unknown group": ("4f01", szl("0a000000"), 0x8104),
+            "truncated data": ("4401", b"\xff", 0x8500),
+        }
+        for name, (function, data, expected) in cases.items():
+            with self.subTest(name):
+                sock = self._handshaked_socket()
+                params = bytes.fromhex("0001120411" + function + "00")
+                reply = self._userdata(sock, params, data)
+                self.assertEqual(reply[:3], (7, 0x0B00, 0))
+                group, subfunction = bytes.fromhex(function)
+                self.assertEqual(
+                    reply[3][:7],
+                    bytes.fromhex("0001120812") + bytes([group + 0x40, subfunction]),
+                )
+                self.assertEqual(unpack("!H", reply[3][10:12])[0], expected)
+                self.assertEqual(reply[4], b"\x0a\x00\x00\x00")
+                self._assert_db_read_works(sock)
+                sock.close()
+
+    def test_malformed_frames_do_not_end_the_session(self):
+        """Frames without a usable S7 header are logged and skipped."""
+        sock = self._handshaked_socket()
+        for s7 in (b"", b"\xff" * 6, b"\x72\x01\x00\x00", b"\x32\x01", b"\x32\x03" * 5):
+            sock.sendall(self._frame(s7))
+        self._assert_db_read_works(sock)
+        # Lengths that point past the end of the frame
+        sock.sendall(self._frame(bytes.fromhex("32010000000affffffff04")))
+        self.assertEqual(self._recv_s7(sock)[:3], (2, 0x0A, 0x8500))
+        self._assert_db_read_works(sock)
+        sock.close()
+
+    def test_refused_requests_are_logged_decoded(self):
+        sock = self._handshaked_socket()
+        drain_log_queue(self.handle)
+        self._job(sock, b"\xaa\x01")
+        self._userdata(
+            sock,
+            bytes.fromhex("0001120411440100"),
+            bytes.fromhex("ff09000499990003"),
+        )
+        self._assert_db_read_works(sock)
+        sock.close()
+        events = [e for e in drain_log_queue(self.handle) if "error" in e]
+        self.assertTrue(events[0]["request"].endswith("aa01"))
+        refused = [e["data"] for e in events]
+        self.assertEqual(refused[0]["function"], 0xAA)
+        self.assertEqual(refused[0]["error_code"], 0x8104)
+        self.assertEqual(refused[1]["group"], 4)
+        self.assertEqual(refused[1]["subfunction"], 1)
+        self.assertEqual(refused[1]["szl_id"], 0x9999)
+        self.assertEqual(refused[1]["szl_index"], 3)

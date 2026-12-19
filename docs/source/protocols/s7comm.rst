@@ -76,6 +76,28 @@ Check a running instance with::
 
     nmap -Pn -p 102 --script s7-info <host>
 
+Refused requests
+----------------
+
+A request Conpot does not support is answered with an S7 error and the session
+stays open. Jobs get an Ack (PDU type 2) with the code in the header; userdata
+requests get it in the response parameters.
+
+* ``0x8104``: function, function group or subfunction not implemented
+* ``0x8500``: malformed request
+* ``0xD401`` / ``0xD402``: unknown SZL ID / unknown SZL index
+
+``0xD402`` is taken from a capture of a CPU 315-2 PN/DP. The other codes carry
+the matching Siemens text, but which code a real CPU picks is **unverified**.
+
+Each request is logged once with its raw bytes (hex, first 1024 bytes of the
+frame) and decoded fields: ``pdu_type`` and ``function``, or ``group``,
+``subfunction``, ``szl_id`` and ``szl_index``. Refused requests add ``error``
+and ``error_code``.
+
+Memory areas
+------------
+
 S7 memory areas are declared under ``<memory_areas>`` in ``s7comm.xml`` and
 backed by the databus (:doc:`../concepts/databus`). Related stop/restart
 probes on Modbus and EtherNet/IP: :doc:`../usage/stop_restart`.
