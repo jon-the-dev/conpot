@@ -24,10 +24,13 @@ import threading
 import time
 import unittest
 from collections import namedtuple
+from unittest import mock
 
 from pysnmp.proto import rfc1902
 
 import conpot.core as conpot_core
+from conpot.emulators.misc.uptime import Uptime
+from conpot.protocols.snmp.databus_mediator import DatabusMediator
 from conpot.protocols.snmp.snmp_server import SNMPServer
 from conpot.tests.helpers import snmp_client
 from conpot.utils.server_tasks import spawn_test_server, teardown_test_server
@@ -136,6 +139,76 @@ class TestSNMPServer(unittest.TestCase):
         else:
             for oid, val in varBindTable:
                 self.result = val.prettyPrint()
+
+
+class TestSNMPUptime(unittest.TestCase):
+    """sysUpTime and snmpEngineTime describe the same clock."""
+
+    def _serve(self, template, protocol="snmp"):
+        args = namedtuple("FakeArgs", "mibcache")
+        args.mibcache = None
+        server, handle = spawn_test_server(SNMPServer, template, protocol, args=args)
+        self.addCleanup(teardown_test_server, server, handle)
+        return server
+
+    def _get(self, server, *oid):
+        result = []
+
+        def callback(engine, request, indication, status, index, var_binds, ctx):
+            self.assertFalse(indication)
+            self.assertFalse(status)
+            result.append(var_binds[0][1])
+
+        client = snmp_client.SNMPClient("127.0.0.1", server.get_port())
+        client.get_command((oid, None), callback=callback)
+        return result[0]
+
+    def _engine_time(self, server):
+        builder = server.cmd_responder.snmpEngine.get_mib_builder()
+        (engine_time,) = builder.import_symbols(
+            "__SNMP-FRAMEWORK-MIB", "snmpEngineTime"
+        )
+        return int(engine_time.syntax.clone())
+
+    def test_sys_up_time_is_engine_time_in_hundredths(self):
+        with mock.patch.object(Uptime, "get_value", return_value=86400):
+            server = self._serve("default")
+        ticks = int(self._get(server, 1, 3, 6, 1, 2, 1, 1, 3, 0))
+        self.assertGreaterEqual(ticks, 86400 * 100)
+        self.assertLess(ticks, 86430 * 100)
+        self.assertLessEqual(abs(self._engine_time(server) - ticks // 100), 2)
+
+        time.sleep(1.1)
+        later = int(self._get(server, 1, 3, 6, 1, 2, 1, 1, 3, 0))
+        self.assertGreaterEqual(later - ticks, 100)
+        self.assertLess(later - ticks, 1000)
+
+    def test_m340_mib_set(self):
+        server = self._serve("plc_modbus")
+        # Values from LibreNMS tests/snmpsim/modicon_m340.snmprec
+        self.assertEqual(
+            b"TELEMECANIQUE BMX P34 2020 REV0290 Modicon M340 CPU 340-20,"
+            b"Ethernet TCPIP",
+            bytes(self._get(server, 1, 3, 6, 1, 2, 1, 1, 1, 0)),
+        )
+        self.assertEqual(
+            "1.3.6.1.4.1.3833.1.7.255.20",
+            str(self._get(server, 1, 3, 6, 1, 2, 1, 1, 2, 0)),
+        )
+        tcp_in_segs = (1, 3, 6, 1, 2, 1, 6, 10, 0)
+        first = int(self._get(server, *tcp_in_segs))
+        time.sleep(0.5)
+        self.assertGreater(int(self._get(server, *tcp_in_segs)), first)
+        self.assertEqual(5, int(self._get(server, 1, 3, 6, 1, 2, 1, 6, 9, 0)))
+        engine_id = bytes(server.cmd_responder.snmpEngine.snmpEngineID)
+        self.assertEqual(struct.pack(">I", 0x80000000 | 3833), engine_id[:4])
+
+    def test_time_ticks_convert_databus_seconds(self):
+        mediator = DatabusMediator({(1, 2): "up"})
+        conpot_core.get_databus().set_value("up", 12.5)
+        self.assertEqual(1250, int(mediator.get_response("TimeTicks", (1, 2))))
+        conpot_core.get_databus().set_value("up", 2**32 / 100 + 1)
+        self.assertEqual(100, int(mediator.get_response("TimeTicks", (1, 2))))
 
 
 class _RecordingResponder(object):

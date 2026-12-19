@@ -46,6 +46,19 @@ The ``headers`` section found within the ``global`` configuration stanza is adde
 delivered. Though, it will be overwritten by headers defined for individual resources if they are featuring the same
 header name.
 
+No ``Server`` header is sent unless the template sets one. Add it to the global headers with the value the emulated
+device really sends:
+
+.. code-block:: toml
+
+    [http.global.headers]
+    "Server" = "ExampleWeb/1.0"
+
+Requests the HTTP library rejects before a page is looked up (a malformed request line or header, an unknown ``Expect``
+value, a body over 1 MiB) are answered with the same global headers and the template's page for that status code. If the
+template has no ``statuscodes/<code>.status`` file, the body is empty. These requests are logged with the last 1024 raw
+bytes received, in hex.
+
 The ``tarpit`` section slows down the delivery of the web page. This is used to simulate slower devices that would not
 deliver websites in a fraction of a second. The tarpit value should be specified in seconds and milliseconds, using one
 or two floats. A single float, e.g. "3.5", would introduce 3.5 seconds of delay before the requested page is delivered

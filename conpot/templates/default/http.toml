@@ -11,6 +11,7 @@ port = 8800
 "disable_method_options" = "false"
 "tarpit" = "0"
 
+# Set "Server" here to send a Server header; none is sent otherwise.
 [http.global.headers]
 "Date" = "Sat, 28 Apr 1984 07:30:00 GMT"
 

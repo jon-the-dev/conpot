@@ -23,7 +23,7 @@ ifSpeed = 100000000
 ifPhysAddress = "0x000e8c29c51a"
 ifAdminStatus = 1
 ifOperStatus = 1
-ifLastChange = { function = "conpot.emulators.misc.uptime.Uptime" }
+ifLastChange = 0
 FacilityName = "Compagnie Generale des Eaux"
 0 = 0
 1 = 1

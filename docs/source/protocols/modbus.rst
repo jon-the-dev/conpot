@@ -121,6 +121,23 @@ Log events for functions 8, 22 and 23 carry the decoded fields, for example
 ``sub_function`` or ``write_values``. ``listen_only`` is set on requests that got
 no reply because of sub-function ``4``.
 
+SunSpec inverter
+----------------
+
+The ``sunspec_inverter`` template is a three-phase PV inverter that SunSpec clients discover on unit id 1 at wire
+address 40000 (register 40001): the ``SunS`` marker, common model 1, inverter model 103 and the end model, laid out as
+in the `published model definitions <https://github.com/sunspec/models>`_.
+
+``conpot.emulators.sunspec.ThreePhaseInverter`` computes the registers on each read. Power follows a half sine from
+6:00 to 18:00 in the host's time zone, current, voltage and DC values agree with it, and lifetime energy counts from
+the commissioning date, so it survives a restart. At night the state is ``SLEEPING``.
+
+The identity is an obvious example. Set your own manufacturer, model, version and serial number in ``template.toml``,
+and the matching ``[modbus.device_info]`` in ``modbus.toml``.
+
+Writes are acknowledged and logged but change nothing, because every point served is a measurement. How a given real
+inverter answers a write to these read-only registers is unverified.
+
 Schneider UMAS (function 90)
 ----------------------------
 

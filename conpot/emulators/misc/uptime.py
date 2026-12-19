@@ -29,3 +29,15 @@ class Uptime:
 
     def get_value(self):
         return calendar.timegm(time.gmtime()) - self.started
+
+
+class Counter:
+    """Counter32 that grows at a steady rate from zero, like uptime does."""
+
+    def __init__(self, per_second):
+        self.per_second = per_second
+        self.started = time.monotonic()
+
+    def get_value(self):
+        elapsed = time.monotonic() - self.started
+        return int(elapsed * self.per_second) % 2**32

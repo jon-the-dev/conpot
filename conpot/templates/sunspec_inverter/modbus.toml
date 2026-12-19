@@ -1,0 +1,20 @@
+[modbus]
+enabled = true
+host = "0.0.0.0"
+port = 5020
+mode = "tcp"
+delay = 0
+
+# Keep in step with the identity in template.toml.
+[modbus.device_info]
+VendorName = "Example Solar"
+ProductCode = "EX-10K"
+MajorMinorRevision = "1.0.0"
+
+# The SunSpec map starts at holding register 40001, wire address 40000:
+# "SunS" (2), common model (68), inverter model 103 (52), end model (2).
+[[modbus.slaves]]
+id = 1
+blocks = [
+  { name = "sunspec_registers", type = "HOLDING_REGISTERS", starting_address = 40000, size = 124 },
+]

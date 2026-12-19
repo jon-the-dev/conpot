@@ -25,6 +25,7 @@ from datetime import datetime
 
 import aiohttp
 from aiohttp import hdrs, web
+from aiohttp.web_protocol import ERROR
 
 import conpot.core as conpot_core
 from conpot.utils.networking import str_to_bytes
@@ -34,6 +35,8 @@ logger = logging.getLogger(__name__)
 
 SUPPORTED_METHODS = frozenset({"GET", "POST", "HEAD", "OPTIONS", "TRACE"})
 HTTP_STATE_KEY = web.AppKey("http_state", object)
+# Raw bytes kept per connection to log a request that never reached handle().
+RAW_LOG_LIMIT = 1024
 
 
 def substitute_template_fields(payload):
@@ -402,11 +405,13 @@ class HttpServerState:
 
 
 class HoneyStreamResponse(web.StreamResponse):
-    """StreamResponse that omits aiohttp's default Server header."""
+    """StreamResponse whose Server header comes from the template, or is absent."""
 
     async def _prepare_headers(self):
+        configured = hdrs.SERVER in self.headers
         await super()._prepare_headers()
-        self.headers.popall(hdrs.SERVER, ())
+        if not configured:
+            self.headers.popall(hdrs.SERVER, ())
 
 
 def _refresh_date_headers(state):
@@ -505,6 +510,103 @@ async def _send_payload(request, status, headers, trailers, payload, chunks, hea
         await resp.write(payload)
     await resp.write_eof()
     return resp
+
+
+class HoneyRequestHandler(web.RequestHandler):
+    """Connection handler that never sends one of aiohttp's own error pages.
+
+    aiohttp answers malformed requests, unroutable paths, unknown
+    expectations, oversized bodies and handler crashes itself, with its name
+    in the Server header and its own wording in the body. Every response
+    passes through finish_response, so those are replaced there.
+    """
+
+    def __init__(self, manager, *, state, **kwargs):
+        super().__init__(manager, **kwargs)
+        self._state = state
+        self._raw_tail = b""
+        self._addrs = None
+
+    def connection_made(self, transport):
+        self._addrs = (
+            transport.get_extra_info("peername"),
+            transport.get_extra_info("sockname"),
+        )
+        super().connection_made(transport)
+
+    def data_received(self, data):
+        self._raw_tail = (self._raw_tail + data)[-RAW_LOG_LIMIT:]
+        super().data_received(data)
+
+    async def finish_response(self, request, resp, start_time):
+        if not isinstance(resp, HoneyStreamResponse):
+            resp = await self._templated_error(request, resp)
+        return await super().finish_response(request, resp, start_time)
+
+    async def _templated_error(self, request, error):
+        state = self._state
+        status = error.status
+        if status == 404 and request.method not in SUPPORTED_METHODS:
+            # CONNECT names a host, not a path, so the router misses it.
+            status = 501
+        if request._message is ERROR:
+            # The request line did not parse, so aiohttp fell back to HTTP/1.0.
+            major, _, minor = state.protocol_version.rpartition("/")[2].partition(".")
+            request._version = aiohttp.HttpVersion(int(major), int(minor))
+
+        path = request.path_qs
+        request_headers = _headers_to_list(request.headers)
+        status, headers, trailers, payload, chunks = await state.load_status(
+            status,
+            path,
+            request_headers,
+            _refresh_date_headers(state),
+            request.method,
+        )
+        _log_request(
+            state,
+            state.protocol_version,
+            request.method,
+            *self._addrs,
+            (path, request_headers, self._raw_tail.hex()),
+            status,
+        )
+        if not error.keep_alive:
+            headers.append(("Connection", "close"))
+        resp = await _send_payload(
+            request,
+            status,
+            headers,
+            trailers,
+            payload,
+            chunks,
+            head_only=request.method == "HEAD",
+        )
+        if not error.keep_alive:
+            resp.force_close()
+        return resp
+
+
+class HoneyServer(web.Server):
+    """aiohttp connection factory that builds HoneyRequestHandler."""
+
+    def __init__(self, server, state):
+        super().__init__(
+            server.request_handler,
+            request_factory=server.request_factory,
+            **server._kwargs,
+        )
+        self._state = state
+
+    def __call__(self):
+        return HoneyRequestHandler(
+            self, state=self._state, loop=self._loop, **self._kwargs
+        )
+
+
+class HoneyAppRunner(web.AppRunner):
+    async def _make_server(self):
+        return HoneyServer(await super()._make_server(), self.app[HTTP_STATE_KEY])
 
 
 def create_app(state):
@@ -647,21 +749,8 @@ def create_app(state):
             head_only=head_only,
         )
 
-    # Register known + uncommon methods so unsupported ones become 501 (not 405).
-    methods = (
-        "GET",
-        "POST",
-        "HEAD",
-        "OPTIONS",
-        "TRACE",
-        "PUT",
-        "DELETE",
-        "PATCH",
-        "CONNECT",
-    )
-    for method in methods:
-        app.router.add_route(method, "/", handle)
-        app.router.add_route(method, "/{path:.*}", handle)
+    # Every method goes to handle(), so unsupported ones become 501 (not 405).
+    app.router.add_route("*", "/{path:.*}", handle)
 
     return app
 
@@ -682,7 +771,7 @@ class CommandResponder(object):
         self._stop = asyncio.Event()
         self._ready = asyncio.Event()
         app = create_app(self.httpd)
-        self._runner = web.AppRunner(app, access_log=None, shutdown_timeout=5.0)
+        self._runner = HoneyAppRunner(app, access_log=None, shutdown_timeout=5.0)
         await self._runner.setup()
         self._site = web.TCPSite(
             self._runner,

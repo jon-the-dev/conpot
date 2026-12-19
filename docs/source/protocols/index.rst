@@ -75,7 +75,7 @@ shipped templates; override them in your profile.
      - :doc:`knxnetip`
    * - ``modbus``
      - 5020
-     - ``default``, ``plc_modbus``
+     - ``default``, ``plc_modbus``, ``sunspec_inverter``
      - :doc:`modbus`
    * - ``opcua``
      - 4840

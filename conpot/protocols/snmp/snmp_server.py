@@ -101,6 +101,9 @@ class SNMPServer(object):
                     symbol_instance = (0,)
                 profile_map_name = symbol["value"]
                 value = conpot_core.get_databus().get_value(profile_map_name)
+                if (mib_name, symbol_name) == ("SNMPv2-MIB", "sysUpTime"):
+                    self.cmd_responder.set_uptime(value)
+                    continue
                 self.cmd_responder.register(
                     mib_name, symbol_name, symbol_instance, value, profile_map_name
                 )
