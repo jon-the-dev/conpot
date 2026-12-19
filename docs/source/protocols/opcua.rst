@@ -64,6 +64,9 @@ Template configuration
      - —
      - Directory for the server key and certificate. Required with
        ``security_policies``
+   * - ``users``
+     - ``[]``
+     - Username logins to accept (``name``, ``password``)
    * - ``variables``
      - —
      - Address-space variables (``name``, ``type``, ``value``)
@@ -96,6 +99,26 @@ The certificate carries ``server_name`` as its common name and
 name the host, since that would identify the sensor; some clients warn about it.
 Any client certificate is accepted. Conpot logs it, and the policy the client
 asked for, with the ``OpenSecureChannel`` request.
+
+Logins
+~~~~~~
+
+Anonymous clients are always accepted. A username login is accepted only if the
+template lists it::
+
+    [[opcua.users]]
+    name = "operator"
+    password = "operator1"
+
+Any other login gets ``BadUserAccessDenied``. Without ``users``, that is every
+username login. A listed user can do what an anonymous client can; nobody gets
+the administrator role, which could delete nodes other clients see. Logins with
+a user certificate are refused.
+
+Each attempt is logged as a ``REQUEST`` event with ``request`` set to ``Login``.
+Its data has ``username``, ``password``, ``password_encryption`` (the algorithm
+the client used, or null) and ``accepted``. Conpot decrypts the password first;
+if it can't, ``password`` is null and ``password_raw`` holds the bytes as hex.
 
 Shipped variables (``opcua`` template)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~

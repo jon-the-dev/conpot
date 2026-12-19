@@ -27,6 +27,8 @@ from asyncua.ua.ua_binary import (
     uatcp_to_binary,
 )
 
+from conpot.protocols.opcua.internal_server import MAX_LOGGED_BYTES, printable
+
 logger = logging.getLogger(__name__)
 
 _PEER_DISCONNECT = (
@@ -56,17 +58,6 @@ _SERVICE_NAMES = {
     ua.ObjectIds.RegisterNodesRequest_Encoding_DefaultBinary: "RegisterNodes",
     ua.ObjectIds.UnregisterNodesRequest_Encoding_DefaultBinary: "UnregisterNodes",
 }
-
-
-# Longest certificate (bytes) or string (characters) copied into an event.
-MAX_LOGGED_BYTES = 4096
-MAX_LOGGED_CHARS = 256
-
-
-def printable(text: str) -> str:
-    """Cap attacker text and make it valid UTF-8 for the log sinks."""
-    raw = text[:MAX_LOGGED_CHARS].encode("utf-8", "surrogateescape")
-    return raw.decode("utf-8", "backslashreplace")
 
 
 def _is_peer_disconnect(exc: BaseException) -> bool:
@@ -155,7 +146,18 @@ class LoggingUaProcessor(UaProcessor):
             self._conpot_session.log_event(event_type="REQUEST", request=service)
         except Exception:
             logger.debug("Could not peek OPC UA service typeid", exc_info=True)
-        return await super().process_message(seqhdr, body)
+        try:
+            return await super().process_message(seqhdr, body)
+        finally:
+            self._log_login()
+
+    def _log_login(self):
+        login = getattr(self.session, "login", None)
+        if login is not None:
+            self.session.login = None
+            self._conpot_session.log_event(
+                event_type="REQUEST", request="Login", **login
+            )
 
 
 def _send_error(writer, session, header, frame, exc) -> None:

@@ -18,6 +18,7 @@ from asyncua import Server, ua
 
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
+from conpot.protocols.opcua.internal_server import ConpotInternalServer
 from conpot.protocols.opcua.security import (
     SECURITY_POLICIES,
     load_or_create_identity,
@@ -70,6 +71,7 @@ class OPCUAServer(object):
         )
         self.application_uri = str(template.get("application_uri", "urn:conpot:opcua"))
         self._variables = list(template.get("variables", []) or [])
+        self._users = list(template.get("users", []))
         self.security_policies = list(template.get("security_policies", []))
         self._certificate = self._private_key = None
         if self.security_policies:
@@ -130,7 +132,7 @@ class OPCUAServer(object):
     async def _bootstrap_ua(self, host: str, port: int) -> None:
         """Init address space + endpoints for the bound host:port (no listen)."""
         with _quiet_nodeset_load():
-            self._ua = Server()
+            self._ua = Server(ConpotInternalServer(self._users))
             await self._ua.init()
         endpoint = f"opc.tcp://{host}:{port}{self.endpoint_path}"
         self._ua.set_endpoint(endpoint)

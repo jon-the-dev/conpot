@@ -394,6 +394,7 @@ opcua = Schema(
                 Or("Basic256Sha256_Sign", "Basic256Sha256_SignAndEncrypt")
             ],
             Optional("certificate_dir"): str,
+            Optional("users"): [{"name": str, "password": str}],
             Optional("variables"): [
                 {
                     "name": str,

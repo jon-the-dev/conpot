@@ -268,3 +268,163 @@ def test_schema_refuses_unknown_policy():
     schemas.opcua.validate({"opcua": {**config, "security_policies": POLICIES}})
     with pytest.raises(SchemaError):
         schemas.opcua.validate({"opcua": {**config, "security_policies": ["None"]}})
+
+
+# Username logins
+
+USERS = [{"name": "operator", "password": "s3cret"}]
+
+
+@pytest.fixture(scope="module")
+def login_server(tmp_path_factory):
+    directory = str(tmp_path_factory.mktemp("login"))
+    with running_server(
+        security_policies=POLICIES, certificate_dir=directory, users=USERS
+    ) as running:
+        yield running
+
+
+def login(running, username, password, client_files=None, mode="Sign"):
+    """Log in with asyncua's client; return the resulting LOGIN event data."""
+    server, handle = running
+    drain_log_queue(handle)
+
+    async def run():
+        client = make_client(server)
+        client.set_user(username)
+        client.set_password(password)
+        if client_files:
+            await client.set_security(
+                SecurityPolicyBasic256Sha256,
+                *client_files,
+                mode=ua.MessageSecurityMode[mode],
+            )
+        return await read_temperature(client)
+
+    error = None
+    try:
+        assert asyncio.run(run()) == 25.0
+    except ua.UaStatusCodeError as exc:
+        error = exc.code
+    events = [e for e in drain_log_queue(handle) if e.get("request") == "Login"]
+    assert len(events) == 1
+    return events[0]["data"], error
+
+
+def test_listed_login_is_accepted_and_logged(login_server):
+    data, error = login(login_server, "operator", "s3cret")
+    assert error is None
+    # The client encrypts the password even though the channel is open.
+    assert data == {
+        "username": "operator",
+        "password": "s3cret",
+        "password_encryption": "http://www.w3.org/2001/04/xmlenc#rsa-oaep",
+        "accepted": True,
+    }
+
+
+@pytest.mark.parametrize("mode", ["Sign", "SignAndEncrypt"])
+def test_login_over_a_secure_channel_is_logged(login_server, client_files, mode):
+    data, error = login(login_server, "operator", "s3cret", client_files, mode)
+    assert error is None
+    assert (data["username"], data["password"]) == ("operator", "s3cret")
+
+
+@pytest.mark.parametrize(
+    "username, password",
+    [("operator", "wrong"), ("root", "s3cret"), ("admin", "admin"), ("", "")],
+)
+def test_unlisted_login_is_rejected_and_logged(login_server, username, password):
+    if not username:
+        # asyncua's client sends an anonymous token for an empty name.
+        data, error = raw_login(login_server, username, password.encode())
+    else:
+        data, error = login(login_server, username, password)
+    assert error == ua.StatusCodes.BadUserAccessDenied
+    assert (data["username"], data["password"]) == (username, password)
+    assert data["accepted"] is False
+
+
+def test_no_login_is_accepted_without_users():
+    with running_server() as running:
+        data, error = login(running, "admin", "admin")
+        assert error == ua.StatusCodes.BadUserAccessDenied
+        assert data["password_encryption"] is None
+        assert data["password"] == "admin"
+        assert asyncio.run(read_temperature(make_client(running[0]))) == 25.0
+
+
+def service_request(client, request):
+    """Send a request on an open raw channel; return the service result."""
+    client.send(struct.pack("<I", 13), struct_to_binary(request))
+    return service_result(client.receive())
+
+
+def service_result(frame):
+    assert frame[:4] == b"MSGF"
+    # 24 bytes of headers, response type id (4), timestamp (8), handle (4)
+    return struct.unpack("<I", frame[40:44])[0]
+
+
+def raw_login(running, username, password, algorithm=None):
+    server, handle = running
+    drain_log_queue(handle)
+    with RawClient(server) as client:
+        client.hello()
+        client.open_channel()
+        assert service_request(client, ua.CreateSessionRequest()) == 0
+        request = ua.ActivateSessionRequest()
+        request.Parameters.UserIdentityToken = ua.UserNameIdentityToken(
+            PolicyId="username",
+            UserName=username,
+            Password=password,
+            EncryptionAlgorithm=algorithm,
+        )
+        result = service_request(client, request)
+    events = [e for e in drain_log_queue(handle) if e.get("request") == "Login"]
+    assert len(events) == 1
+    return events[0]["data"], result
+
+
+def test_undecryptable_password_is_logged_raw(login_server):
+    data, error = raw_login(
+        login_server,
+        "operator",
+        b"\x01\x02",
+        "http://www.w3.org/2001/04/xmlenc#rsa-oaep",
+    )
+    assert error == ua.StatusCodes.BadIdentityTokenInvalid
+    assert data["password"] is None
+    assert data["password_raw"] == "0102"
+    assert data["accepted"] is False
+
+
+def test_hostile_credentials_are_capped_and_serialisable(login_server):
+    data, error = raw_login(login_server, "\udcff" * 5000, b"p" * 5000)
+    assert error == ua.StatusCodes.BadUserAccessDenied
+    assert data["username"].startswith("\\xff")
+    data["username"].encode("utf-8")
+    assert data["password"] == "p" * 256
+
+
+def test_null_username_is_not_anonymous(login_server):
+    data, error = raw_login(login_server, None, None)
+    assert error == ua.StatusCodes.BadUserAccessDenied
+    assert data["username"] == ""
+
+
+def test_login_never_grants_admin(tmp_path):
+    """asyncua makes "admin" an administrator, who can delete any node."""
+
+    async def run(server):
+        client = make_client(server)
+        client.set_user("admin")
+        client.set_password("admin")
+        async with client:
+            node = client.get_node("ns=2;i=2")
+            with pytest.raises(ua.uaerrors.BadUserAccessDenied):
+                await client.delete_nodes([node])
+            return await node.read_value()
+
+    with running_server(users=[{"name": "admin", "password": "admin"}]) as running:
+        assert asyncio.run(run(running[0])) == 25.0
