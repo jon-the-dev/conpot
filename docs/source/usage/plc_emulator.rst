@@ -99,8 +99,8 @@ Configuration
 -------------
 
 The profile lives under ``conpot/templates/plc_modbus/``:
-``template.toml`` (databus + metadata) and ``modbus.toml`` (slave and
-blocks).
+``template.toml`` (databus + metadata), ``modbus.toml`` (slave and
+blocks) and ``snmp.toml`` (the SNMP agent of the same Modicon M340).
 
 Databus lists
 ~~~~~~~~~~~~~

@@ -2,7 +2,7 @@
 unit = "plc_modbus"
 vendor = "Conpot"
 description = "Modbus slave whose coils and registers are driven by a PLC scan cycle"
-protocols = ["modbus"]
+protocols = ["modbus", "snmp"]
 creator = "the conpot team"
 
 [core.databus.key_value_mappings]
@@ -10,6 +10,24 @@ memoryModbusSlave1BlockA = { value = "[0 for b in range(0,8)]" }
 memoryModbusSlave1BlockB = { value = "[0 for b in range(0,8)]" }
 memoryModbusSlave1BlockC = { value = "[0 for b in range(0,8)]" }
 memoryModbusSlave1BlockD = { value = "[0 for b in range(0,8)]" }
+# SNMP identity of a BMX P34 2020. Text, OID and counter rates come from a walk
+# of a real unit: LibreNMS tests/snmpsim/modicon_m340.snmprec (787351450 ticks
+# of uptime, so ipInReceives 2347968430 is about 298 packets per second).
+SystemDescription = "TELEMECANIQUE BMX P34 2020 REV0290 Modicon M340 CPU 340-20,Ethernet TCPIP"
+sysObjectID = "1.3.6.1.4.1.3833.1.7.255.20"
+Uptime = { function = "conpot.emulators.misc.uptime.Uptime" }
+sysContact = ""
+sysName = ""
+sysLocation = ""
+ipInReceives = { function = "conpot.emulators.misc.uptime.Counter", params = [298.2] }
+ipInDelivers = { function = "conpot.emulators.misc.uptime.Counter", params = [298.2] }
+ipOutRequests = { function = "conpot.emulators.misc.uptime.Counter", params = [164.3] }
+tcpInSegs = { function = "conpot.emulators.misc.uptime.Counter", params = [298.2] }
+tcpOutSegs = { function = "conpot.emulators.misc.uptime.Counter", params = [163.9] }
+tcpPassiveOpens = { function = "conpot.emulators.misc.uptime.Counter", params = [0.393] }
+tcpEstabResets = { function = "conpot.emulators.misc.uptime.Counter", params = [0.393] }
+tcpCurrEstab = 5
+counterZero = 0
 # Keep this key equal to [modbus].umas_cpu_state_key.
 plc_cpu_running = { value = "[1]" } # STOP retains outputs/counters, not RUN status
 plc_scan = { function = "conpot.emulators.plc.scan_cycle.PlcScanCycle" }

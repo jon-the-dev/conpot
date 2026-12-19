@@ -4,6 +4,7 @@
 import asyncio
 import logging
 import socket
+import time
 
 from pyasn1.type import univ
 from pysmi.reader import FileReader, HttpReader
@@ -188,6 +189,20 @@ class CommandResponder(object):
                 self._udp_sock.close()
             except OSError:
                 pass
+
+    def set_uptime(self, seconds):
+        """Make sysUpTime and snmpEngineTime count from ``seconds`` ago.
+
+        PySNMP serves both from its own start time. Giving the two objects the
+        same origin is what keeps them in step; a databus lookup per request
+        would be a second clock.
+        """
+        started = int(time.time() - seconds)
+        mib = self.snmpEngine.get_mib_builder()
+        (sysUpTime,) = mib.import_symbols("__SNMPv2-MIB", "sysUpTime")
+        (snmpEngineTime,) = mib.import_symbols("__SNMP-FRAMEWORK-MIB", "snmpEngineTime")
+        sysUpTime.syntax.createdAt = started
+        snmpEngineTime.syntax = snmpEngineTime.syntax.clone(started)
 
     def register(self, mibname, symbolname, instance, value, profile_map_name):
         """Register OID"""

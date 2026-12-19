@@ -74,6 +74,9 @@ class DatabusMediator(object):
                 # dynamic responses are not supported for this class (yet)
                 return False
             response_value = self.databus.get_value(self.oid_map[OID])
+            if reference_class == "TimeTicks":
+                # The databus keeps seconds; TimeTicks are hundredths modulo 2^32.
+                response_value = int(response_value * 100) % 2**32
             return response_class(response_value)
         else:
             return None

@@ -89,6 +89,12 @@ Dynamic values also come from the databus. Use ``type="function"`` to point at a
             </mib>
 
 ``Uptime`` returns seconds since Conpot started (or since an optional constructor start time).
+The databus keeps uptimes in seconds. SNMP converts every ``TimeTicks`` object to hundredths of a second.
+
+``sysUpTime`` is read from the databus once, at start. From then on ``sysUpTime`` and the SNMPv3
+``snmpEngineTime`` count from that same origin, so a client that reads both sees one clock.
+
+``conpot.emulators.misc.uptime.Counter`` is a ``Counter32`` that grows from zero at ``params = [per_second]``.
 For other dynamic behaviour, add your own emulator class and register it the same way on the databus.
 
 The SNMP interface can be configured to adjust its behaviour by adding the corresponding configuration directives to
@@ -166,3 +172,16 @@ Conpot avoids both:
     host = "0.0.0.0"
     port = 16100
     engine_id = "800010e905a1b2c3d4e5f60718"
+
+The enterprise number in the engine ID therefore follows ``sysObjectID``: a template that serves
+``1.3.6.1.4.1.3833.1.7.255.20`` is reported by nmap ``snmp-info`` as Schneider Electric.
+
+Modicon M340 example
+--------------------
+
+The ``plc_modbus`` template also answers SNMP as the BMX P34 2020 its Modbus identity names. ``sysDescr``,
+``sysObjectID``, the served objects and the traffic rates come from a walk of a real unit published by LibreNMS
+(``tests/snmpsim/modicon_m340.snmprec``). Differences from that unit:
+
+* The interface table is missing. It needs IF-MIB, which PySNMP does not bundle and would download at start.
+* Conpot also answers SNMPv3. Whether an M340 does, and with which engine ID, is unverified.
