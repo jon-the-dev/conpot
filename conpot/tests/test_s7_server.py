@@ -16,10 +16,13 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 import socket
+import time
 import unittest
 from struct import pack, unpack
 
+import conpot.core as conpot_core
 from conpot.protocols.s7comm.s7 import S7
+from conpot.protocols.s7comm.s7_memory_map import S7MemoryMap
 from conpot.protocols.s7comm.s7_server import S7Server
 from conpot.tests.helpers import s7comm_client
 from conpot.utils.server_tasks import (
@@ -638,3 +641,179 @@ class TestS7Server(unittest.TestCase):
         self.assertEqual(set(logged), set(cases))
         for name, (_, argument) in cases.items():
             self.assertTrue(logged[name].endswith(argument.decode()))
+
+    def _cotp_connect(self, dst_tsap):
+        """Send a COTP connection request; return (socket, reply TPDU)."""
+        sock = socket.create_connection((self.server_host, self.server_port), 2)
+        sock.sendall(
+            bytes.fromhex("0300001611e00000001400c1020100c202")
+            + pack("!H", dst_tsap)
+            + bytes.fromhex("c0010a")
+        )
+        header = self._recv_exact(sock, 4)
+        return sock, self._recv_exact(sock, unpack("!H", header[2:])[0] - 4)
+
+    def test_rack_and_slot_sweep_finds_one_cpu(self):
+        found = []
+        for rack in range(8):
+            for slot in range(32):
+                sock, reply = self._cotp_connect(0x0100 | rack << 5 | slot)
+                if reply[1] == 0xD0:
+                    found.append((rack, slot))
+                else:
+                    # Disconnect Request: our reference, then the server hangs up
+                    self.assertEqual(reply[:4], b"\x06\x80\x00\x14")
+                    self.assertEqual(sock.recv(1), b"")
+                sock.close()
+        self.assertEqual(found, [(0, 2)])
+
+    def test_tsaps_are_optional_in_the_template(self):
+        self.s7_instance.wrapped.tsaps = []
+        sock, reply = self._cotp_connect(0x0317)
+        sock.close()
+        self.assertEqual(reply[1], 0xD0)
+
+    def test_split_and_coalesced_frames(self):
+        sock = self._handshaked_socket()
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        item = s7comm_client.s7._var_item(0x84, 1, 0, 2)
+        header = pack("!BBHHHH", 0x32, 1, 0, 1, 14, 0)
+        request = self._frame(header + b"\x04\x01" + item)
+        for byte in request:
+            sock.sendall(bytes([byte]))
+            time.sleep(0.002)
+        self.assertEqual(self._recv_s7(sock)[:3], (3, 1, 0))
+        sock.sendall(request * 3)
+        for _ in range(3):
+            self.assertEqual(self._recv_s7(sock)[:3], (3, 1, 0))
+        sock.close()
+
+    def test_cotp_fragments_are_reassembled(self):
+        sock = self._handshaked_socket()
+        s7 = pack("!BBHHHH", 0x32, 1, 0, 9, 14, 0) + b"\x04\x01"
+        s7 += s7comm_client.s7._var_item(0x84, 1, 0, 2)
+        sock.sendall(self._frame(s7[:5], eot=0) + self._frame(b"", eot=0))
+        sock.sendall(self._frame(s7[5:20], eot=0) + self._frame(s7[20:]))
+        self.assertEqual(self._recv_s7(sock)[:4], (3, 9, 0, b"\x04\x01"))
+        sock.close()
+
+    def test_endless_cotp_fragments_end_the_session(self):
+        sock = self._handshaked_socket()
+        with self.assertRaises(OSError):
+            for _ in range(100):
+                sock.sendall(self._frame(b"\x32" * 1000, eot=0))
+                time.sleep(0.001)
+            self._recv_exact(sock, 1)
+        sock.close()
+
+    def test_slow_frame_is_dropped(self):
+        """The time limit covers a whole frame, not each byte."""
+        self.s7_instance.wrapped.timeout = 0.3
+        sock = self._handshaked_socket()
+        started = time.monotonic()
+        with self.assertRaises(OSError):
+            for byte in self._frame(b"\x32" * 100):
+                sock.sendall(bytes([byte]))
+                time.sleep(0.05)
+        self.assertLess(time.monotonic() - started, 2)
+        sock.close()
+
+    def _read_item(self, sock, word_len, count, db, area, address):
+        item = pack("!BBBBHHI", 0x12, 10, 0x10, word_len, count, db, area << 24)
+        item = item[:-3] + address.to_bytes(3, "big")
+        return self._job(sock, b"\x04\x01" + item)[4]
+
+    def _write_item(self, sock, word_len, count, db, area, address, data):
+        item = pack("!BBBBHHI", 0x12, 10, 0x10, word_len, count, db, area << 24)
+        item = item[:-3] + address.to_bytes(3, "big")
+        return self._job(sock, b"\x05\x01" + item, data)[4]
+
+    def test_read_transport_sizes(self):
+        """Transport size and length unit depend on the requested type."""
+        db = conpot_core.get_databus().get_value("s7_db1")
+        db[0:8] = b"\x04\x02\x03\x04\x05\x06\x07\x08"
+        cases = (
+            # word length, count, bit address, reply; * = captured on a real CPU
+            ("BIT *", 0x01, 1, 2, "ff03000101"),
+            ("BIT", 0x01, 1, 3, "ff03000100"),
+            ("BYTE *", 0x02, 2, 8, "ff0400100203"),
+            ("WORD", 0x04, 1, 0, "ff0400100402"),
+            ("INT", 0x05, 1, 0, "ff0500100402"),
+            ("DWORD *", 0x06, 1, 0, "ff04002004020304"),
+            ("REAL *", 0x08, 1, 0, "ff07000404020304"),
+        )
+        sock = self._handshaked_socket()
+        for name, word_len, count, address, expected in cases:
+            with self.subTest(name):
+                data = self._read_item(sock, word_len, count, 1, 0x84, address)
+                self.assertEqual(data.hex(), expected)
+        sock.close()
+
+    def test_item_errors(self):
+        sock = self._handshaked_socket()
+        cases = (
+            # A CPU 315-2 PN/DP answers a missing DB with 0a000000.
+            ("missing DB", (0x02, 64, 99, 0x84, 0), "0a000000"),
+            ("out of range", (0x02, 8, 1, 0x84, 255 * 8), "05000000"),
+            ("unknown type", (0x77, 1, 1, 0x84, 0), "06000000"),
+            ("several bits", (0x01, 2, 1, 0x84, 0), "06000000"),
+            ("unknown area", (0x02, 1, 0, 0x99, 0), "0a000000"),
+        )
+        for name, item, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(self._read_item(sock, *item).hex(), expected)
+        # More data than any PDU can carry
+        item = s7comm_client.s7._var_item(0x84, 1, 0, 250)
+        reply = self._job(sock, b"\x04\xff" + item * 255)
+        self.assertEqual(reply[:3], (2, 0x0B00, 0x8500))
+        self._assert_db_read_works(sock)
+        sock.close()
+
+    def test_write_bit_and_real(self):
+        db = conpot_core.get_databus().get_value("s7_db1")
+        db[0:8] = bytes(8)
+        sock = self._handshaked_socket()
+        data = bytes.fromhex("0003000101")
+        self.assertEqual(self._write_item(sock, 1, 1, 1, 0x84, 5, data), b"\xff")
+        self.assertEqual(db[0], 0x20)
+        # Written to a CPU 315-2 PN/DP by python-snap7: REAL length is in bytes
+        data = bytes.fromhex("0007000479e9f642")
+        self.assertEqual(self._write_item(sock, 8, 1, 1, 0x84, 32, data), b"\xff")
+        self.assertEqual(bytes(db[4:8]), b"\x79\xe9\xf6\x42")
+        # Less data than the item announces
+        data = bytes.fromhex("0004000879")
+        self.assertEqual(self._write_item(sock, 4, 1, 1, 0x84, 0, data), b"\x07")
+        self.assertEqual(db[0], 0x20)
+        sock.close()
+
+    def test_timers_counters_and_peripherals(self):
+        bus = conpot_core.get_databus()
+        bus.get_value("s7_timers")[6:8] = b"\x01\x23"
+        bus.get_value("s7_counters")[6:8] = b"\x04\x56"
+        bus.get_value("s7_peripherals")[3] = 0x78
+        sock = self._handshaked_socket()
+        # Timers and counters are addressed by number; length is in bytes.
+        self.assertEqual(
+            self._read_item(sock, 0x1D, 2, 0, 0x1D, 3).hex(), "ff09000401230000"
+        )
+        self.assertEqual(
+            self._read_item(sock, 0x1C, 1, 0, 0x1C, 3).hex(), "ff0900020456"
+        )
+        self.assertEqual(
+            self._read_item(sock, 0x02, 1, 0, 0x80, 24).hex(), "ff04000878"
+        )
+        # A CPU 315-2 PN/DP refused both writes with item code 0x03.
+        data = bytes.fromhex("000900020123")
+        for area in (0x1C, 0x1D):
+            self.assertEqual(self._write_item(sock, area, 1, 0, area, 0, data), b"\x03")
+        sock.close()
+
+    def test_memory_map_area_types(self):
+        """Every S7 area can be declared; instance DBs are the same blocks."""
+        memory_map = S7MemoryMap()
+        for area in ("P", "L", "V", "T", "C"):
+            memory_map.register(area, 0, "s7_merkers")
+        for code in (0x80, 0x86, 0x87, 0x1C, 0x1D):
+            self.assertEqual(len(memory_map.read(code, 0, 0, 2)), 2)
+        memory_map.register("DB", 5, "s7_merkers")
+        self.assertEqual(len(memory_map.read(0x85, 5, 0, 2)), 2)

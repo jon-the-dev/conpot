@@ -106,8 +106,26 @@ frame) and decoded fields: ``pdu_type`` and ``function``, or ``group``,
 ``subfunction``, ``szl_id`` and ``szl_index``. Refused requests add ``error``
 and ``error_code``.
 
+Connection
+----------
+
+``tsaps`` in ``s7comm.toml`` lists the called TSAPs that answer. The high byte is
+the connection type (1 PG, 2 OP, 3 S7 basic), the low byte is rack * 32 + slot.
+The default template answers for rack 0, slot 2. Any other TSAP gets a COTP
+Disconnect Request and the connection closes (**unverified** against a real
+CPU). Leave ``tsaps`` out to accept every TSAP.
+
+S7 packets split over COTP fragments are reassembled, up to 8192 bytes. A frame
+must arrive completely within 5 seconds of its first byte.
+
 Memory areas
 ------------
+
+Besides ``DB``, ``M``, ``I`` and ``Q``, the area types ``P`` (peripherals), ``L``
+(local data), ``V`` (S7-200 variable memory), ``T`` (timers) and ``C`` (counters)
+can be declared. Timers and counters take 2 bytes each. Reads of instance DBs
+(area 0x85) use the ``DB`` areas. Writes to timers and counters are refused with
+item code ``0x03``, as a CPU 315-2 PN/DP does.
 
 S7 memory areas are declared under ``<memory_areas>`` in ``s7comm.xml`` and
 backed by the databus (:doc:`../concepts/databus`). Related stop/restart

@@ -61,7 +61,8 @@ usually store a **databus key name**, not the payload itself. Missing keys raise
 ``AssertionError`` when a handler calls ``get_value``.
 
 S7 memory areas are declared under ``<memory_areas>`` in ``s7comm.xml``. Each
-``<area>`` maps an S7 address space (``DB``, ``M``, ``I``, or ``Q``) to a databus
+``<area>`` maps an S7 address space (``DB``, ``M``, ``I``, ``Q``, ``P``, ``L``,
+``V``, ``T``, or ``C``) to a databus
 key. Prefer ``bytearray`` values for those keys so Read/Write VAR can mutate the
 process image in place (Modbus blocks typically use lists of ints instead).
 

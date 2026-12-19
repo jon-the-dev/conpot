@@ -2,6 +2,9 @@
 enabled = true
 host = "0.0.0.0"
 port = 10201
+# Called TSAPs that answer: connection type (1 PG, 2 OP, 3 basic), then rack * 32 + slot.
+# Leave out to accept any TSAP.
+tsaps = [0x0102, 0x0202, 0x0302]
 
 [[s7comm.system_status_lists]]
 id = "W#16#xy1C"
@@ -51,3 +54,18 @@ size = 32
 type = "Q"
 name = "s7_outputs"
 size = 32
+
+[[s7comm.memory_areas]]
+type = "P"
+name = "s7_peripherals"
+size = 256
+
+[[s7comm.memory_areas]]
+type = "T"
+name = "s7_timers"
+size = 512
+
+[[s7comm.memory_areas]]
+type = "C"
+name = "s7_counters"
+size = 512

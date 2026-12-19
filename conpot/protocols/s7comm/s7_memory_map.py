@@ -5,19 +5,26 @@
 # as published by the Free Software Foundation; either version 2
 # of the License, or (at your option) any later version.
 
-"""Databus-backed S7 memory areas (DB / M / I / Q)."""
+"""Databus-backed S7 memory areas (DB / M / I / Q / P / L / V / T / C)."""
 
 import logging
+import threading
 
 import conpot.core as conpot_core
 
 logger = logging.getLogger(__name__)
 
 # S7 area codes (any-type addressing)
+AREA_C = 0x1C
+AREA_T = 0x1D
+AREA_P = 0x80
 AREA_I = 0x81
 AREA_Q = 0x82
 AREA_M = 0x83
 AREA_DB = 0x84
+AREA_DI = 0x85  # instance DBs: the same blocks as AREA_DB
+AREA_L = 0x86
+AREA_V = 0x87
 
 AREA_NAME_TO_CODE = {
     "DB": AREA_DB,
@@ -27,6 +34,11 @@ AREA_NAME_TO_CODE = {
     "PE": AREA_I,
     "Q": AREA_Q,
     "PA": AREA_Q,
+    "P": AREA_P,
+    "L": AREA_L,
+    "V": AREA_V,
+    "T": AREA_T,
+    "C": AREA_C,
 }
 
 # Cap a single item to avoid unbounded PDU assembly from untrusted clients.
@@ -34,7 +46,11 @@ MAX_ITEM_BYTES = 1024
 
 
 class S7AddressError(Exception):
-    """Requested address is outside a configured area or unknown."""
+    """Requested address is outside a configured area."""
+
+
+class S7AreaError(S7AddressError):
+    """Requested area or data block does not exist."""
 
 
 class S7MemoryMap(object):
@@ -43,6 +59,7 @@ class S7MemoryMap(object):
     def __init__(self):
         # (area_code, db_number) -> databus key name
         self._keys = {}
+        self._bit_lock = threading.Lock()
 
     def register(self, area_type, number, databus_key, size=None):
         area_type = area_type.upper()
@@ -75,6 +92,8 @@ class S7MemoryMap(object):
             self.register(area_type, num, name.strip(), size_int)
 
     def _lookup_key(self, area_code, db_number):
+        if area_code == AREA_DI:
+            area_code = AREA_DB
         if area_code != AREA_DB:
             db_number = 0
         return self._keys.get((area_code, db_number))
@@ -98,7 +117,7 @@ class S7MemoryMap(object):
             raise S7AddressError("invalid read length")
         key = self._lookup_key(area_code, db_number)
         if key is None:
-            raise S7AddressError("area not configured")
+            raise S7AreaError("area not configured")
         store = self._store(key)
         size = self._length(store)
         if offset < 0 or offset + length > size:
@@ -122,7 +141,7 @@ class S7MemoryMap(object):
             raise S7AddressError("invalid write length")
         key = self._lookup_key(area_code, db_number)
         if key is None:
-            raise S7AddressError("area not configured")
+            raise S7AreaError("area not configured")
         store = self._store(key)
         size = self._length(store)
         if offset < 0 or offset + len(data) > size:
@@ -141,3 +160,11 @@ class S7MemoryMap(object):
             conpot_core.get_databus().set_value(key, bytearray(updated))
             return
         raise S7AddressError("unsupported databus value type for S7 memory")
+
+    def write_bit(self, area_code, db_number, offset, bit, value):
+        """Set or clear one bit, leaving the rest of its byte alone."""
+        with self._bit_lock:
+            byte = self.read(area_code, db_number, offset, 1)[0]
+            mask = 1 << bit
+            byte = byte | mask if value else byte & ~mask
+            self.write(area_code, db_number, offset, bytes([byte]))

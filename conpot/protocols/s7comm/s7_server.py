@@ -16,7 +16,8 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 import socket
-from struct import unpack
+import time
+from struct import pack, unpack
 from conpot.protocols.s7comm.tpkt import TPKT
 from conpot.protocols.s7comm.cotp import COTP as COTP_BASE_packet
 from conpot.protocols.s7comm.cotp import COTP_ConnectionRequest
@@ -34,12 +35,21 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# Bytes of a frame written to the session log. The largest S7 PDU is 960 bytes.
+# Bytes of a request or response written to the session log.
 MAX_LOGGED_BYTES = 1024
+# Bytes of COTP user data collected from fragments into one S7 packet.
+MAX_PACKET_BYTES = 8192
+# ISO 8073 disconnect reason "address unknown". UNVERIFIED: how a real CPU
+# refuses a TSAP (reason code, or no Disconnect Request at all).
+_DR_ADDRESS_UNKNOWN = 3
 
 
 def _logged_hex(frame):
     return frame[:MAX_LOGGED_BYTES].hex()
+
+
+def _logged_tsap(tsap):
+    return tsap.hex() if isinstance(tsap, bytes) else "{0:04x}".format(tsap)
 
 
 @conpot_protocol
@@ -49,6 +59,8 @@ class S7Server(object):
         self.ssl_lists = {}
         self.ssl_versions = {}
         self.memory_map = S7MemoryMap()
+        # Called TSAPs that answer; empty accepts every TSAP.
+        self.tsaps = template.get("tsaps", [])
         self.cpu = S7CPU()
         self.server = None
         S7.ssl_lists = self.ssl_lists
@@ -72,10 +84,14 @@ class S7Server(object):
         logger.info("Conpot S7Comm initialized")
 
     @staticmethod
-    def _recv_exact(sock, size):
+    def _recv_exact(sock, size, deadline):
         """Read ``size`` bytes, or None if the peer closes first."""
         data = b""
         while len(data) < size:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("incomplete frame")
+            sock.settimeout(remaining)
             chunk = sock.recv(size - len(data))
             if not chunk:
                 return None
@@ -83,10 +99,20 @@ class S7Server(object):
         return data
 
     def _recv_frame(self, sock, session):
-        """Read one TPKT frame, or None if the connection cannot continue."""
-        header = self._recv_exact(sock, 4)
-        if header is None:
+        """Read one TPKT frame, or None if the connection cannot continue.
+
+        A client may idle for ``self.timeout`` seconds between frames, and has
+        as long again to send a whole frame once it started one.
+        """
+        sock.settimeout(self.timeout)
+        first = sock.recv(1)
+        if not first:
             return None
+        deadline = time.monotonic() + self.timeout
+        rest = self._recv_exact(sock, 3, deadline)
+        if rest is None:
+            return None
+        header = first + rest
         version, _, length = unpack("!BBH", header)
         if version != 3 or length <= 4:
             logger.info("S7 error: Invalid TPKT header. (%s)", session.id)
@@ -94,10 +120,12 @@ class S7Server(object):
                 error="S7 error: Invalid TPKT header", request=_logged_hex(header)
             )
             return None
-        body = self._recv_exact(sock, length - 4)
+        body = self._recv_exact(sock, length - 4, deadline)
+        sock.settimeout(self.timeout)
         return None if body is None else header + body
 
     def _handle_connection_request(self, sock, frame, cotp_packet, session):
+        """Answer a COTP connection request; False if its TSAP is refused."""
         request = COTP_ConnectionRequest().dissect(cotp_packet.payload)
         logger.info(
             "Received COTP Connection Request: dst-ref:%s src-ref:%s dst-tsap:%s "
@@ -109,6 +137,28 @@ class S7Server(object):
             request.tpdu_size,
             session.id,
         )
+        accepted = not self.tsaps or request.dst_tsap in self.tsaps
+        if accepted:
+            reply = self._connection_confirm(request)
+        else:
+            # Disconnect Request: destination and source reference, reason
+            reply = COTP_BASE_packet(
+                0x80, 0, pack("!HHB", request.src_ref, 0, _DR_ADDRESS_UNKNOWN)
+            )
+        response = TPKT(3, reply.pack()).pack()
+        sock.sendall(response)
+        event = {"error": "S7 error: TSAP refused"} if not accepted else {}
+        session.log_event(
+            request=_logged_hex(frame),
+            response=_logged_hex(response),
+            src_tsap=_logged_tsap(request.src_tsap),
+            dst_tsap=_logged_tsap(request.dst_tsap),
+            **event,
+        )
+        return accepted
+
+    @staticmethod
+    def _connection_confirm(request):
         confirm = COTP_ConnectionConfirm(
             request.src_ref,
             request.dst_ref,
@@ -117,13 +167,11 @@ class S7Server(object):
             request.dst_tsap,
             0x0A,
         ).assemble()
-        response = TPKT(3, COTP_BASE_packet(0xD0, 0, confirm).pack()).pack()
-        sock.sendall(response)
-        session.log_event(request=_logged_hex(frame), response=_logged_hex(response))
+        return COTP_BASE_packet(0xD0, 0, confirm)
 
-    def _handle_s7(self, sock, frame, cotp_packet, address, session):
+    def _handle_s7(self, sock, frame, packet, address, session):
         # raises ParseException without the S7 magic number (0x32)
-        request = S7().parse(cotp_packet.trailer)
+        request = S7().parse(packet)
         logger.info(
             "Received S7 packet: magic:%s pdu_type:%s reserved:%s req_id:%s param_len:%s "
             "data_len:%s result_inf:%s session_id:%s",
@@ -150,17 +198,32 @@ class S7Server(object):
 
     def _serve(self, sock, address, session):
         connected = False
+        # COTP fragments of the current S7 packet, and their raw frames
+        packet, raw = b"", b""
         while True:
             frame = self._recv_frame(sock, session)
             if frame is None:
                 return
+            raw = (raw + frame)[:MAX_LOGGED_BYTES]
             try:
                 cotp_packet = COTP_BASE_packet().parse(TPKT().parse(frame).payload)
                 if cotp_packet.tpdu_type == 0xE0:
-                    self._handle_connection_request(sock, frame, cotp_packet, session)
-                    connected = True
+                    connected = self._handle_connection_request(
+                        sock, frame, cotp_packet, session
+                    )
+                    if not connected:
+                        return
                 elif cotp_packet.tpdu_type == 0xF0 and connected:
-                    self._handle_s7(sock, frame, cotp_packet, address, session)
+                    packet += cotp_packet.trailer
+                    if len(packet) > MAX_PACKET_BYTES:
+                        session.log_event(
+                            error="S7 error: packet too long", request=_logged_hex(raw)
+                        )
+                        return
+                    if not cotp_packet.opt_field & 0x80:
+                        # More fragments follow
+                        continue
+                    self._handle_s7(sock, raw, packet, address, session)
                 else:
                     raise ParseException(
                         "s7comm",
@@ -169,10 +232,10 @@ class S7Server(object):
             except ParseException as error:
                 # The frame boundary is known, so the session can go on.
                 logger.info("S7 error: %s. (%s)", error, session.id)
-                session.log_event(error=str(error), request=_logged_hex(frame))
+                session.log_event(error=str(error), request=_logged_hex(raw))
+            packet, raw = b"", b""
 
     def handle(self, sock, address):
-        sock.settimeout(self.timeout)
         session = conpot_core.get_session(
             "s7comm",
             address[0],

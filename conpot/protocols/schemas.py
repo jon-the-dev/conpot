@@ -165,6 +165,7 @@ s7comm = Schema(
             "enabled": bool,
             "host": str,
             "port": int,
+            Optional("tsaps"): [int],
             Optional("system_status_lists"): [
                 {
                     "id": str,

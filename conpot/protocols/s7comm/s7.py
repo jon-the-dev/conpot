@@ -12,7 +12,13 @@ from conpot.protocols.s7comm.exceptions import (
     ParseException,
     S7RequestError,
 )
-from conpot.protocols.s7comm.s7_memory_map import S7AddressError, S7MemoryMap
+from conpot.protocols.s7comm.s7_memory_map import (
+    AREA_C,
+    AREA_T,
+    S7AddressError,
+    S7AreaError,
+    S7MemoryMap,
+)
 from conpot.utils.networking import str_to_bytes
 import logging
 
@@ -49,30 +55,66 @@ ERROR_WRONG_FRAME = 0x8500
 ERROR_SZL_ID = 0xD401
 ERROR_SZL_INDEX = 0xD402
 
+# Largest reply to a Read VAR request
+MAX_PDU_BYTES = 960
+
+# Item return codes. 0x03 (write to timers and counters) and 0x0A (missing DB)
+# were captured from S7-300 CPUs (github.com/gymgit/s7-pcaps,
+# snap7_s300_everything.pcapng frame 54, snap7_s300_readVar.pcapng frame 2);
+# Snap7 knows the others by the same meaning.
 S7_ITEM_OK = 0xFF
+S7_ITEM_ACCESS_DENIED = 0x03
 S7_ITEM_ADDRESS_ERROR = 0x05
+S7_ITEM_TYPE_ERROR = 0x06
+S7_ITEM_SIZE_ERROR = 0x07
 S7_ITEM_NOT_AVAILABLE = 0x0A
 
-# Request-item word lengths (any-type) → bytes per element
-_WORD_LEN_BYTES = {
-    0x01: 0,  # BIT — handled specially
-    0x02: 1,  # BYTE
-    0x03: 1,  # CHAR
-    0x04: 2,  # WORD
-    0x05: 2,  # INT
-    0x06: 4,  # DWORD
-    0x07: 4,  # DINT
-    0x08: 4,  # REAL
+# Data transport sizes. The length field counts bits for the first three and
+# bytes for the others.
+_TRANSPORT_BIT = 0x03
+_TRANSPORT_BYTE = 0x04
+_TRANSPORT_INT = 0x05
+_TRANSPORT_REAL = 0x07
+_TRANSPORT_OCTET = 0x09
+_BIT_LENGTH_TRANSPORTS = (_TRANSPORT_BIT, _TRANSPORT_BYTE, _TRANSPORT_INT)
+
+# Request-item word lengths (any-type): bytes per element, reply transport size
+_WORD_LEN_BIT = 0x01
+_WORD_LENGTHS = {
+    _WORD_LEN_BIT: (1, _TRANSPORT_BIT),
+    0x02: (1, _TRANSPORT_BYTE),  # BYTE
+    0x03: (1, _TRANSPORT_OCTET),  # CHAR
+    0x04: (2, _TRANSPORT_BYTE),  # WORD
+    0x05: (2, _TRANSPORT_INT),  # INT
+    0x06: (4, _TRANSPORT_BYTE),  # DWORD
+    0x07: (4, _TRANSPORT_INT),  # DINT
+    0x08: (4, _TRANSPORT_REAL),  # REAL
+    AREA_C: (2, _TRANSPORT_OCTET),  # COUNTER
+    AREA_T: (2, _TRANSPORT_OCTET),  # TIMER
 }
 
 
-def _item_byte_length(word_len, count):
-    if word_len == 0x01:
-        return (count + 7) // 8
-    unit = _WORD_LEN_BYTES.get(word_len)
-    if unit is None:
-        return count
-    return count * unit
+class _ItemError(Exception):
+    """One item of a read or write request fails with this return code."""
+
+    def __init__(self, return_code):
+        super().__init__(return_code)
+        self.return_code = return_code
+
+
+def _item_layout(item):
+    """Return (byte offset, byte length, transport size) of a request item."""
+    if item["word_len"] not in _WORD_LENGTHS:
+        raise _ItemError(S7_ITEM_TYPE_ERROR)
+    size, transport = _WORD_LENGTHS[item["word_len"]]
+    if item["word_len"] == _WORD_LEN_BIT and item["count"] != 1:
+        raise _ItemError(S7_ITEM_TYPE_ERROR)
+    # Timers and counters are addressed by number, everything else by bit.
+    by_number = item["area"] in (AREA_C, AREA_T)
+    if by_number != (item["word_len"] in (AREA_C, AREA_T)):
+        raise _ItemError(S7_ITEM_TYPE_ERROR)
+    offset = item["bit_addr"] * 2 if by_number else item["bit_addr"] >> 3
+    return offset, size * item["count"], transport
 
 
 # SZL 0x0011 returns these records: module, basic hardware, basic firmware,
@@ -355,8 +397,7 @@ class S7(object):
             # return_code (ignored on request), transport_size, length
             transport = raw[offset + 1]
             length_field = unpack("!H", raw[offset + 2 : offset + 4])[0]
-            # Transport 0x03 BIT / 0x04 BYTE-oriented → length in bits; 0x09 → bytes
-            if transport in (0x03, 0x04, 0x05, 0x06, 0x07):
+            if transport in _BIT_LENGTH_TRANSPORTS:
                 byte_len = (length_field + 7) // 8
             else:
                 byte_len = length_field
@@ -383,28 +424,58 @@ class S7(object):
             success=success,
         )
 
+    def _read_item(self, item):
+        """Return the reply chunk of one Read VAR item."""
+        offset, byte_len, transport = _item_layout(item)
+        try:
+            raw = S7.memory_map.read(item["area"], item["db_number"], offset, byte_len)
+        except S7AreaError:
+            raise _ItemError(S7_ITEM_NOT_AVAILABLE)
+        except S7AddressError:
+            raise _ItemError(S7_ITEM_ADDRESS_ERROR)
+        length = byte_len
+        if transport == _TRANSPORT_BIT:
+            raw = bytes([raw[0] >> (item["bit_addr"] & 7) & 1])
+        elif transport in _BIT_LENGTH_TRANSPORTS:
+            length = byte_len * 8
+        return pack("!BBH", S7_ITEM_OK, transport, length) + raw
+
     def request_read_var(self):
         """Handle Read VAR (0x04); returns Ack-Data parameters and data."""
         items = self._parse_request_items()
         response_data = b""
-        for index, item in enumerate(items):
-            byte_len = _item_byte_length(item["word_len"], item["count"])
-            try:
-                raw = S7.memory_map.read(
-                    item["area"], item["db_number"], item["byte_offset"], byte_len
-                )
-                # BYTE-oriented transport with length in bits (common for BYTE/WORD)
-                chunk = pack("!BBH", S7_ITEM_OK, 0x04, byte_len * 8) + raw
-                self._log_var_event("READ_VAR", item, byte_len, True)
-            except S7AddressError:
-                chunk = pack("!B", S7_ITEM_NOT_AVAILABLE)
-                self._log_var_event("READ_VAR", item, byte_len, False)
+        for item in items:
             # Even padding between data items
-            if index < len(items) - 1 and (len(chunk) % 2) == 1:
-                chunk += b"\x00"
+            response_data += bytes(len(response_data) % 2)
+            try:
+                chunk = self._read_item(item)
+                self._log_var_event("READ_VAR", item, len(chunk) - 4, True)
+            except _ItemError as error:
+                chunk = pack("!BBH", error.return_code, 0, 0)
+                self._log_var_event("READ_VAR", item, item["count"], False)
             response_data += chunk
-        response_params = pack("!BB", 0x04, len(items))
-        return response_params, response_data
+            # 12 byte header, 2 byte parameters. UNVERIFIED: the error code a
+            # real CPU sends; Snap7 expects this one.
+            if 14 + len(response_data) > MAX_PDU_BYTES:
+                raise S7RequestError(ERROR_WRONG_FRAME, "reply exceeds the PDU size")
+        return pack("!BB", 0x04, len(items)), response_data
+
+    def _write_item(self, item, payload):
+        offset, byte_len, transport = _item_layout(item)
+        if item["area"] in (AREA_C, AREA_T):
+            raise _ItemError(S7_ITEM_ACCESS_DENIED)
+        if len(payload) != byte_len:
+            raise _ItemError(S7_ITEM_SIZE_ERROR)
+        address = (item["area"], item["db_number"], offset)
+        try:
+            if transport == _TRANSPORT_BIT:
+                S7.memory_map.write_bit(*address, item["bit_addr"] & 7, payload[0] & 1)
+            else:
+                S7.memory_map.write(*address, payload)
+        except S7AreaError:
+            raise _ItemError(S7_ITEM_NOT_AVAILABLE)
+        except S7AddressError:
+            raise _ItemError(S7_ITEM_ADDRESS_ERROR)
 
     def request_write_var(self):
         """Handle Write VAR (0x05); returns Ack-Data parameters and per-item status."""
@@ -412,21 +483,16 @@ class S7(object):
         payloads = self._parse_write_data_items(len(items))
         status = b""
         for item, payload in zip(items, payloads):
-            expected = _item_byte_length(item["word_len"], item["count"])
-            if expected and len(payload) != expected:
-                # Allow payload length from transport header to drive the write size
-                pass
+            return_code = S7_ITEM_OK
             try:
-                S7.memory_map.write(
-                    item["area"], item["db_number"], item["byte_offset"], payload
-                )
-                status += pack("!B", S7_ITEM_OK)
-                self._log_var_event("WRITE_VAR", item, len(payload), True)
-            except S7AddressError:
-                status += pack("!B", S7_ITEM_ADDRESS_ERROR)
-                self._log_var_event("WRITE_VAR", item, len(payload), False)
-        response_params = pack("!BB", 0x05, len(items))
-        return response_params, status
+                self._write_item(item, payload)
+            except _ItemError as error:
+                return_code = error.return_code
+            status += bytes([return_code])
+            self._log_var_event(
+                "WRITE_VAR", item, len(payload), return_code == S7_ITEM_OK
+            )
+        return pack("!BB", 0x05, len(items)), status
 
     def pack(self):
         if self.pdu_type not in self.pdu_mapping:
