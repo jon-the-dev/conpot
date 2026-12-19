@@ -183,6 +183,7 @@ class EnipServer(object):
                             )
                             return
         finally:
+            protocol.close_session(session_handle)
             if accum:
                 self._log_unfinished(session, accum)
             session.log_event(event_type="CONNECTION_CLOSED")
@@ -224,6 +225,7 @@ class EnipServer(object):
             logger.exception("ENIP UDP handling failed for %s", address)
             session.log_event(event_type="CONNECTION_FAILED")
         finally:
+            protocol.close_session(session_handle)
             session.log_event(event_type="CONNECTION_CLOSED")
 
     def handle(self, *args):

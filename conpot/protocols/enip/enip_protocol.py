@@ -20,7 +20,6 @@ from ethernetip.cip.attribute import AttributeAccess, CipAttribute
 from ethernetip.cip.cip_class import CipClass
 from ethernetip.cip.cpf import CpfItem, CpfItemType, encode_cpf
 from ethernetip.cip.data_types import CipDataType
-from ethernetip.cip.dispatcher import CipDispatcher
 from ethernetip.cip.encapsulation import (
     SIZE as HEADER_SIZE,
     EncapsulationCommand,
@@ -30,8 +29,6 @@ from ethernetip.cip.encapsulation import (
 from ethernetip.cip.identity_info import IdentityInfo
 from ethernetip.cip import standard_services as std
 from ethernetip.cip.path import CipPath
-from ethernetip.cip.service import CipServiceResponse
-from ethernetip.cip.status import PATH_SEGMENT_ERROR, CipStatus
 from ethernetip.device.identity_object import create_identity_class
 from ethernetip.protocol.messages import (
     EncapsulationMessage,
@@ -46,7 +43,11 @@ from ethernetip.protocol.messages import (
 )
 from ethernetip.protocol.session_manager import SessionManager
 
-from conpot.protocols.enip.enip_decode import split_request
+from conpot.protocols.enip.logix import (
+    LogixDispatcher,
+    MessageRouter,
+    create_tag_class,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,9 +117,10 @@ def _initial_attr_data(
     return cip_type, elem * size
 
 
-def build_dispatcher(identity: IdentityInfo, tags) -> CipDispatcher:
+def build_dispatcher(identity: IdentityInfo, tags) -> LogixDispatcher:
     """Register Identity plus template tag classes/instances/attributes."""
-    dispatcher = CipDispatcher()
+    # UNVERIFIED: a controller has the project name here, not its product name.
+    dispatcher = LogixDispatcher(identity.product_name)
     dispatcher.register_class(create_identity_class(identity))
 
     # class_code -> CipClass
@@ -132,8 +134,7 @@ def build_dispatcher(identity: IdentityInfo, tags) -> CipDispatcher:
 
         cip_class = classes.get(cls_id)
         if cip_class is None:
-            cip_class = CipClass(cls_id, "TagClass_%d" % cls_id)
-            cip_class.add_standard_instance_services()
+            cip_class = create_tag_class(cls_id)
             classes[cls_id] = cip_class
             dispatcher.register_class(cip_class)
 
@@ -141,11 +142,14 @@ def build_dispatcher(identity: IdentityInfo, tags) -> CipDispatcher:
         if instance is None:
             instance = cip_class.create_instance(ins_id)
 
+        # Strings are one element; _initial_attr_data accepts no other types.
+        element_size = _TYPE_WIRE.get(tag.type, (None, len(initial)))[1]
         existing = instance.get_attribute(att_id)
         if existing is not None:
             assert existing.data_type is cip_type and existing.data_length == len(
                 initial
             ), ("Incompatible Attribute types for tag %r" % tag.name)
+            dispatcher.add_tag(tag.name, existing, element_size)
             continue
 
         access = (
@@ -153,7 +157,9 @@ def build_dispatcher(identity: IdentityInfo, tags) -> CipDispatcher:
             | AttributeAccess.SET_SINGLE
             | AttributeAccess.GET_ALL
         )
-        instance.add_attribute(CipAttribute(att_id, cip_type, access, initial))
+        attribute = CipAttribute(att_id, cip_type, access, initial)
+        instance.add_attribute(attribute)
+        dispatcher.add_tag(tag.name, attribute, element_size)
         logger.debug(
             "Creating tag: %-14s@%-10s %s[%d]",
             tag.name,
@@ -168,10 +174,11 @@ def build_dispatcher(identity: IdentityInfo, tags) -> CipDispatcher:
 class EnipProtocol:
     """Parse encapsulation frames and build replies via a CipDispatcher."""
 
-    def __init__(self, dispatcher: CipDispatcher, identity: IdentityInfo, port: int):
+    def __init__(self, dispatcher: LogixDispatcher, identity: IdentityInfo, port: int):
         self.dispatcher = dispatcher
         self.identity = identity
         self.port = port
+        self.router = MessageRouter(dispatcher)
         self.sessions = SessionManager()
         self._manager = EncapsulationMessageManager()
 
@@ -205,6 +212,11 @@ class EnipProtocol:
             msg = EncapsulationMessage(header, bytes(frame[HEADER_SIZE:]), remote_addr)
         return msg, total
 
+    def close_session(self, session_handle: int) -> None:
+        """Forget a session and its connections. Call this when the client is gone."""
+        self.sessions.unregister(session_handle)
+        self.router.close_session(session_handle)
+
     def dispatch_message(
         self, msg, session_handle: int, local_addr: str
     ) -> tuple[bytes | None, int, bool]:
@@ -226,12 +238,14 @@ class EnipProtocol:
             return self._handle_list_services(msg), session_handle, False
 
         if isinstance(msg, RegisterSessionMessage):
+            # One session per client, so that repeating this cannot grow memory.
+            self.close_session(session_handle)
             reply = self._handle_register_session(msg)
             new_handle = EncapsulationHeader.parse(reply).session_handle
             return reply, new_handle, False
 
         if isinstance(msg, UnregisterSessionMessage):
-            self.sessions.unregister(msg.session_handle)
+            self.close_session(session_handle)
             return None, 0, False
 
         if isinstance(msg, SendRRDataMessage):
@@ -337,22 +351,6 @@ class EnipProtocol:
         )
         return reply.to_bytes()
 
-    def _dispatch_cip(self, mr: bytes) -> bytes | None:
-        """Run one CIP request. Returns None if it is shorter than its declared path."""
-        parts = split_request(mr)
-        if parts is None:
-            return None
-        service_code, path, _, data = parts
-        if path is None:
-            response = CipServiceResponse.error(
-                service_code, CipStatus.error(PATH_SEGMENT_ERROR)
-            )
-        else:
-            response = self.dispatcher.dispatch(service_code, path, data)
-        mr_buf = bytearray(4096)
-        mr_len = response.encode(mr_buf)
-        return bytes(mr_buf[:mr_len])
-
     def _handle_send_rr_data(
         self, msg: SendRRDataMessage, session_handle: int
     ) -> bytes:
@@ -364,7 +362,7 @@ class EnipProtocol:
                 EncapsulationStatus.INVALID_SESSION_HANDLE,
             )
 
-        mr_reply = self._dispatch_cip(msg.cip_data)
+        mr_reply = self.router.route(msg.cip_data, session_handle)
         if mr_reply is None:
             return _build_error_response(
                 EncapsulationCommand.SEND_RR_DATA,
@@ -398,7 +396,9 @@ class EnipProtocol:
                 msg.sender_context,
                 EncapsulationStatus.INVALID_SESSION_HANDLE,
             )
-        if len(msg.cip_data) < 2:
+        connection = self.router.find_connection(session_handle, msg.connection_id)
+        # UNVERIFIED: a controller may drop data for an unknown connection instead.
+        if connection is None or len(msg.cip_data) < 2:
             return _build_error_response(
                 EncapsulationCommand.SEND_UNIT_DATA,
                 msg.session_handle,
@@ -406,7 +406,7 @@ class EnipProtocol:
                 EncapsulationStatus.INCORRECT_DATA,
             )
         (seq_count,) = struct.unpack_from("<H", msg.cip_data, 0)
-        mr_reply = self._dispatch_cip(msg.cip_data[2:])
+        mr_reply = self.router.route(msg.cip_data[2:], session_handle)
         if mr_reply is None:
             return _build_error_response(
                 EncapsulationCommand.SEND_UNIT_DATA,
@@ -418,7 +418,7 @@ class EnipProtocol:
             session_handle=session_handle,
             status=EncapsulationStatus.SUCCESS,
             sender_context=msg.sender_context,
-            connection_id=msg.connection_id,
+            connection_id=connection.to_connection_id,
             cip_data=struct.pack("<H", seq_count) + mr_reply,
         )
         return reply.to_bytes()
