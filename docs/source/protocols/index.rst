@@ -51,7 +51,7 @@ shipped templates; override them in your profile.
      - :doc:`http`
    * - ``iccp``
      - 102
-     - ``iccp``
+     - ``iccp``, ``iec61850``
      - :doc:`iccp`
    * - ``IEC104``
      - 2404

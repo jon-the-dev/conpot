@@ -890,6 +890,12 @@ class asdu_infobj_103(Packet):
     ]
 
 
+def _bind_once(lower, upper):
+    """Bind two layers unless already bound; received frames must not grow the list."""
+    if all(bound is not upper for _, bound in lower.payload_guess):
+        bind_layers(lower, upper)
+
+
 # IEC104 asdu head
 class asdu_head(Packet):
     name = "asdu_head"
@@ -923,67 +929,67 @@ class asdu_head(Packet):
     def guess_payload_class(self, payload):
         if self.TypeID == 1:
             if self.SQ == 0:
-                # List--bind_layers(asdu_infobj_1, asdu_infobj_1)  # if SQ = 0
-                # List--bind_layers(SIQ, asdu_infobj_1)  # if SQ = 0
-                bind_layers(asdu_infobj_1, asdu_infobj_1)  # if SQ = 0
-                bind_layers(SIQ, Padding)  # if SQ = 0
+                # List--_bind_once(asdu_infobj_1, asdu_infobj_1)  # if SQ = 0
+                # List--_bind_once(SIQ, asdu_infobj_1)  # if SQ = 0
+                _bind_once(asdu_infobj_1, asdu_infobj_1)  # if SQ = 0
+                _bind_once(SIQ, Padding)  # if SQ = 0
             else:
-                # List--bind_layers(SIQ, Padding)  # if SQ = 1
-                bind_layers(SIQ, SIQ)  # if SQ = 1
+                # List--_bind_once(SIQ, Padding)  # if SQ = 1
+                _bind_once(SIQ, SIQ)  # if SQ = 1
             return asdu_infobj_1
         elif self.TypeID == 2:
             return asdu_infobj_2
         elif self.TypeID == 3:
             if self.SQ == 0:
-                bind_layers(asdu_infobj_3, asdu_infobj_3)  # if SQ = 0
-                bind_layers(DIQ, Padding)  # if SQ = 0
+                _bind_once(asdu_infobj_3, asdu_infobj_3)  # if SQ = 0
+                _bind_once(DIQ, Padding)  # if SQ = 0
             else:
-                bind_layers(DIQ, DIQ)  # if SQ = 1
+                _bind_once(DIQ, DIQ)  # if SQ = 1
             return asdu_infobj_3
         elif self.TypeID == 4:
             return asdu_infobj_4
         elif self.TypeID == 5:
             if self.SQ == 0:
-                bind_layers(asdu_infobj_5, asdu_infobj_5)  # if SQ = 0
-                bind_layers(QDS, Padding)  # if SQ = 0
+                _bind_once(asdu_infobj_5, asdu_infobj_5)  # if SQ = 0
+                _bind_once(QDS, Padding)  # if SQ = 0
             else:
-                bind_layers(QDS, VTI)  # if SQ = 1
+                _bind_once(QDS, VTI)  # if SQ = 1
             return asdu_infobj_5
         elif self.TypeID == 6:
             return asdu_infobj_6
         elif self.TypeID == 7:
             if self.SQ == 0:
-                bind_layers(asdu_infobj_7, asdu_infobj_7)  # if SQ = 0
-                bind_layers(QDS, Padding)  # if SQ = 0
+                _bind_once(asdu_infobj_7, asdu_infobj_7)  # if SQ = 0
+                _bind_once(QDS, Padding)  # if SQ = 0
             else:
-                bind_layers(QDS, BSI)  # if SQ = 1
+                _bind_once(QDS, BSI)  # if SQ = 1
             return asdu_infobj_7
         elif self.TypeID == 8:
             return asdu_infobj_8
         elif self.TypeID == 9:
             if self.SQ == 0:
-                bind_layers(asdu_infobj_9, asdu_infobj_9)  # if SQ = 0
-                bind_layers(QDS, Padding)  # if SQ = 0
+                _bind_once(asdu_infobj_9, asdu_infobj_9)  # if SQ = 0
+                _bind_once(QDS, Padding)  # if SQ = 0
             else:
-                bind_layers(QDS, NVA)  # if SQ = 1
+                _bind_once(QDS, NVA)  # if SQ = 1
             return asdu_infobj_9
         elif self.TypeID == 10:
             return asdu_infobj_10
         elif self.TypeID == 11:
             if self.SQ == 0:
-                bind_layers(asdu_infobj_11, asdu_infobj_11)  # if SQ = 0
-                bind_layers(QDS, Padding)  # if SQ = 0
+                _bind_once(asdu_infobj_11, asdu_infobj_11)  # if SQ = 0
+                _bind_once(QDS, Padding)  # if SQ = 0
             else:
-                bind_layers(QDS, SVA)  # if SQ = 1
+                _bind_once(QDS, SVA)  # if SQ = 1
             return asdu_infobj_11
         elif self.TypeID == 12:
             return asdu_infobj_12
         elif self.TypeID == 13:
             if self.SQ == 0:
-                bind_layers(asdu_infobj_13, asdu_infobj_13)  # if SQ = 0
-                bind_layers(QDS, Padding)  # if SQ = 0
+                _bind_once(asdu_infobj_13, asdu_infobj_13)  # if SQ = 0
+                _bind_once(QDS, Padding)  # if SQ = 0
             else:
-                bind_layers(QDS, FloatField)  # if SQ = 1
+                _bind_once(QDS, FloatField)  # if SQ = 1
             return asdu_infobj_13
         elif self.TypeID == 14:
             return asdu_infobj_14

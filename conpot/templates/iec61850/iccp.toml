@@ -1,0 +1,116 @@
+# An IED on the MMS server of the iccp protocol. All identity strings and values are
+# placeholders; set them to match the device you want to show.
+#
+# Point names are MMS item names: logical node $ functional constraint $ data object
+# $ attribute. The levels in between are listed and can be read as structures, with
+# their members in the order used here.
+[iccp]
+enabled = true
+host = "0.0.0.0"
+port = 102
+timeout = 5
+vendor = "Generic"
+model = "BC-1"
+revision = "1.0"
+domain = "BAY1LD0"
+
+# Breaker position (Pos$stVal) is a double point: "01" is open, "10" is closed.
+# ctlModel 0 is status-only, so the breaker has no CO (control) branch.
+points = [
+  { name = "LLN0$ST$Mod$stVal", type = "integer", value = 1 },
+  { name = "LLN0$ST$Mod$q", type = "bitstring", value = "0000000000000" },
+  { name = "LLN0$ST$Mod$t", type = "timestamp" },
+  { name = "LLN0$ST$Beh$stVal", type = "integer", value = 1 },
+  { name = "LLN0$ST$Beh$q", type = "bitstring", value = "0000000000000" },
+  { name = "LLN0$ST$Beh$t", type = "timestamp" },
+  { name = "LLN0$ST$Health$stVal", type = "integer", value = 1 },
+  { name = "LLN0$ST$Health$q", type = "bitstring", value = "0000000000000" },
+  { name = "LLN0$ST$Health$t", type = "timestamp" },
+  { name = "LLN0$CF$Mod$ctlModel", type = "integer", value = 0 },
+  { name = "LLN0$DC$NamPlt$vendor", type = "string", value = "Generic" },
+  { name = "LLN0$DC$NamPlt$swRev", type = "string", value = "1.0" },
+  { name = "LLN0$DC$NamPlt$d", type = "string", value = "Feeder bay 1" },
+  { name = "LLN0$DC$NamPlt$configRev", type = "string", value = "1" },
+  { name = "LLN0$EX$NamPlt$ldNs", type = "string", value = "IEC 61850-7-4:2007" },
+
+  { name = "LPHD1$ST$PhyHealth$stVal", type = "integer", value = 1 },
+  { name = "LPHD1$ST$PhyHealth$q", type = "bitstring", value = "0000000000000" },
+  { name = "LPHD1$ST$PhyHealth$t", type = "timestamp" },
+  { name = "LPHD1$ST$Proxy$stVal", type = "boolean", value = false },
+  { name = "LPHD1$ST$Proxy$q", type = "bitstring", value = "0000000000000" },
+  { name = "LPHD1$ST$Proxy$t", type = "timestamp" },
+  { name = "LPHD1$DC$PhyNam$vendor", type = "string", value = "Generic" },
+  { name = "LPHD1$DC$PhyNam$swRev", type = "string", value = "1.0" },
+  { name = "LPHD1$DC$PhyNam$serNum", type = "string", value = "000001" },
+  { name = "LPHD1$DC$PhyNam$model", type = "string", value = "BC-1" },
+
+  { name = "XCBR1$ST$Mod$stVal", type = "integer", value = 1 },
+  { name = "XCBR1$ST$Mod$q", type = "bitstring", value = "0000000000000" },
+  { name = "XCBR1$ST$Mod$t", type = "timestamp" },
+  { name = "XCBR1$ST$Beh$stVal", type = "integer", value = 1 },
+  { name = "XCBR1$ST$Beh$q", type = "bitstring", value = "0000000000000" },
+  { name = "XCBR1$ST$Beh$t", type = "timestamp" },
+  { name = "XCBR1$ST$Health$stVal", type = "integer", value = 1 },
+  { name = "XCBR1$ST$Health$q", type = "bitstring", value = "0000000000000" },
+  { name = "XCBR1$ST$Health$t", type = "timestamp" },
+  { name = "XCBR1$ST$Loc$stVal", type = "boolean", value = false },
+  { name = "XCBR1$ST$Loc$q", type = "bitstring", value = "0000000000000" },
+  { name = "XCBR1$ST$Loc$t", type = "timestamp" },
+  { name = "XCBR1$ST$OpCnt$stVal", type = "integer", value = 214 },
+  { name = "XCBR1$ST$OpCnt$q", type = "bitstring", value = "0000000000000" },
+  { name = "XCBR1$ST$OpCnt$t", type = "timestamp" },
+  { name = "XCBR1$ST$Pos$stVal", type = "bitstring", value = "10" },
+  { name = "XCBR1$ST$Pos$q", type = "bitstring", value = "0000000000000" },
+  { name = "XCBR1$ST$Pos$t", type = "timestamp" },
+  { name = "XCBR1$ST$BlkOpn$stVal", type = "boolean", value = false },
+  { name = "XCBR1$ST$BlkOpn$q", type = "bitstring", value = "0000000000000" },
+  { name = "XCBR1$ST$BlkOpn$t", type = "timestamp" },
+  { name = "XCBR1$ST$BlkCls$stVal", type = "boolean", value = false },
+  { name = "XCBR1$ST$BlkCls$q", type = "bitstring", value = "0000000000000" },
+  { name = "XCBR1$ST$BlkCls$t", type = "timestamp" },
+  { name = "XCBR1$CF$Mod$ctlModel", type = "integer", value = 0 },
+  { name = "XCBR1$CF$Pos$ctlModel", type = "integer", value = 0 },
+  { name = "XCBR1$CF$BlkOpn$ctlModel", type = "integer", value = 0 },
+  { name = "XCBR1$CF$BlkCls$ctlModel", type = "integer", value = 0 },
+  { name = "XCBR1$DC$NamPlt$vendor", type = "string", value = "Generic" },
+  { name = "XCBR1$DC$NamPlt$swRev", type = "string", value = "1.0" },
+  { name = "XCBR1$DC$NamPlt$d", type = "string", value = "Feeder breaker" },
+
+  { name = "MMXU1$ST$Mod$stVal", type = "integer", value = 1 },
+  { name = "MMXU1$ST$Mod$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$ST$Mod$t", type = "timestamp" },
+  { name = "MMXU1$ST$Beh$stVal", type = "integer", value = 1 },
+  { name = "MMXU1$ST$Beh$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$ST$Beh$t", type = "timestamp" },
+  { name = "MMXU1$ST$Health$stVal", type = "integer", value = 1 },
+  { name = "MMXU1$ST$Health$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$ST$Health$t", type = "timestamp" },
+  { name = "MMXU1$MX$TotW$mag$f", type = "float", value = 39190000.0 },
+  { name = "MMXU1$MX$TotW$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$MX$TotW$t", type = "timestamp" },
+  { name = "MMXU1$MX$Hz$mag$f", type = "float", value = 50.01 },
+  { name = "MMXU1$MX$Hz$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$MX$Hz$t", type = "timestamp" },
+  { name = "MMXU1$MX$PhV$phsA$cVal$mag$f", type = "float", value = 63510.0 },
+  { name = "MMXU1$MX$PhV$phsA$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$MX$PhV$phsA$t", type = "timestamp" },
+  { name = "MMXU1$MX$PhV$phsB$cVal$mag$f", type = "float", value = 63480.0 },
+  { name = "MMXU1$MX$PhV$phsB$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$MX$PhV$phsB$t", type = "timestamp" },
+  { name = "MMXU1$MX$PhV$phsC$cVal$mag$f", type = "float", value = 63550.0 },
+  { name = "MMXU1$MX$PhV$phsC$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$MX$PhV$phsC$t", type = "timestamp" },
+  { name = "MMXU1$MX$A$phsA$cVal$mag$f", type = "float", value = 212.1 },
+  { name = "MMXU1$MX$A$phsA$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$MX$A$phsA$t", type = "timestamp" },
+  { name = "MMXU1$MX$A$phsB$cVal$mag$f", type = "float", value = 211.6 },
+  { name = "MMXU1$MX$A$phsB$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$MX$A$phsB$t", type = "timestamp" },
+  { name = "MMXU1$MX$A$phsC$cVal$mag$f", type = "float", value = 212.4 },
+  { name = "MMXU1$MX$A$phsC$q", type = "bitstring", value = "0000000000000" },
+  { name = "MMXU1$MX$A$phsC$t", type = "timestamp" },
+  { name = "MMXU1$CF$Mod$ctlModel", type = "integer", value = 0 },
+  { name = "MMXU1$DC$NamPlt$vendor", type = "string", value = "Generic" },
+  { name = "MMXU1$DC$NamPlt$swRev", type = "string", value = "1.0" },
+  { name = "MMXU1$DC$NamPlt$d", type = "string", value = "Feeder measurements" },
+]
