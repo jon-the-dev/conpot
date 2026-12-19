@@ -18,6 +18,10 @@ from asyncua import Server, ua
 
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
+from conpot.protocols.opcua.security import (
+    SECURITY_POLICIES,
+    load_or_create_identity,
+)
 from conpot.protocols.opcua.session import run_opcua_session
 from conpot.utils.asyncio_serve import _set_listener_addrs
 
@@ -66,6 +70,14 @@ class OPCUAServer(object):
         )
         self.application_uri = str(template.get("application_uri", "urn:conpot:opcua"))
         self._variables = list(template.get("variables", []) or [])
+        self.security_policies = list(template.get("security_policies", []))
+        self._certificate = self._private_key = None
+        if self.security_policies:
+            if not template.get("certificate_dir"):
+                raise ValueError("opcua security_policies needs a certificate_dir")
+            self._certificate, self._private_key = load_or_create_identity(
+                template["certificate_dir"], self.application_uri, self.server_name
+            )
 
         self._ua: Server | None = None
         self._ua_started = False
@@ -93,7 +105,12 @@ class OPCUAServer(object):
         assert self._ua is not None
         self._ua.set_server_name(self.server_name)
         await self._ua.set_application_uri(self.application_uri)
-        self._ua.set_security_policy([ua.SecurityPolicyType.NoSecurity])
+        self._ua.iserver.certificate = self._certificate
+        self._ua.iserver.private_key = self._private_key
+        self._ua.set_security_policy(
+            [ua.SecurityPolicyType.NoSecurity]
+            + [SECURITY_POLICIES[name] for name in self.security_policies]
+        )
 
         idx = await self._ua.register_namespace(self.namespace_uri)
         folder = await self._ua.nodes.objects.add_object(idx, "Plant")

@@ -390,6 +390,10 @@ opcua = Schema(
             Optional("server_name"): str,
             Optional("namespace_uri"): str,
             Optional("application_uri"): str,
+            Optional("security_policies"): [
+                Or("Basic256Sha256_Sign", "Basic256Sha256_SignAndEncrypt")
+            ],
+            Optional("certificate_dir"): str,
             Optional("variables"): [
                 {
                     "name": str,

@@ -7,9 +7,10 @@ attack-session logging; protocol PDUs and the address space are handled by
 `asyncua <https://pypi.org/project/asyncua/>`_ (``UaProcessor`` /
 ``InternalServer``). ``BinaryServer`` is not used.
 
-This is a honeypot subset for scanners and clients — SecurityPolicy **None**
-only. FileType transfer capture, Sign/Encrypt, and proxying to a live PLC are
-out of scope; see GitHub issue `#82`.
+This is a honeypot subset for scanners and clients. SecurityPolicy **None** is
+always offered, and **Basic256Sha256** can be added (see below). FileType
+transfer capture and proxying to a live PLC are out of scope; see GitHub issue
+`#82`.
 
 ``asyncua`` is licensed LGPL-3+. That is an explicit maintainer tradeoff with
 Conpot's GPL-2.0-only license.
@@ -55,12 +56,46 @@ Template configuration
    * - ``application_uri``
      - ``urn:conpot:opcua``
      - Application URI
+   * - ``security_policies``
+     - ``[]``
+     - Secure endpoints to offer beside None: ``Basic256Sha256_Sign``,
+       ``Basic256Sha256_SignAndEncrypt``
+   * - ``certificate_dir``
+     - —
+     - Directory for the server key and certificate. Required with
+       ``security_policies``
    * - ``variables``
      - —
      - Address-space variables (``name``, ``type``, ``value``)
 
 If ``variables`` is empty, the server seeds ``Temperature = 25.0``. Concurrent
 TCP clients share one ``InternalServer`` address space.
+
+Security policies and the server certificate
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+To offer signed and encrypted endpoints as well as None::
+
+    [opcua]
+    security_policies = ["Basic256Sha256_Sign", "Basic256Sha256_SignAndEncrypt"]
+    certificate_dir = "/var/lib/conpot/opcua"
+
+On the first start Conpot creates ``opcua_key.pem`` (mode 0600) and the
+self-signed ``opcua_cert.der`` in ``certificate_dir``, and it uses the same pair
+from then on. Every installation gets its own key. Conpot ships none, because a
+shared certificate would let anyone recognise the sensors.
+
+Pick a directory that survives restarts, that the Conpot user can write to, and
+that isn't part of a template or of the ``data_fs`` that holds uploads. In Docker
+that means a volume. A relative path is resolved against the working directory.
+To use your own certificate, put both files there before the first start (PEM key
+without a password, DER certificate).
+
+The certificate carries ``server_name`` as its common name and
+``application_uri`` as its URI, so set both before the first start. It does not
+name the host, since that would identify the sensor; some clients warn about it.
+Any client certificate is accepted. Conpot logs it, and the policy the client
+asked for, with the ``OpenSecureChannel`` request.
 
 Shipped variables (``opcua`` template)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -107,6 +142,8 @@ Each TCP client gets an attack session. Typical ``event_type`` values:
 
 * ``NEW_CONNECTION`` / ``CONNECTION_LOST`` — connect and cleanup
 * ``REQUEST`` — Hello, OpenSecureChannel, CreateSession, Read, Browse, …
+* ``MALFORMED`` — a message that ended the connection, as hex, with the status
+  code sent to the client
 
 Idle sockets time out after ``timeout`` seconds so banner scans do not leave
 sessions hung open.

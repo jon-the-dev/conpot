@@ -20,7 +20,12 @@ from asyncua.common.connection import TransportLimits
 from asyncua.common.utils import Buffer, NotEnoughData
 from asyncua.server.internal_server import InternalServer
 from asyncua.server.uaprocessor import UaProcessor
-from asyncua.ua.ua_binary import header_from_binary, nodeid_from_binary
+from asyncua.ua.ua_binary import (
+    header_from_binary,
+    nodeid_from_binary,
+    struct_from_binary,
+    uatcp_to_binary,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +56,17 @@ _SERVICE_NAMES = {
     ua.ObjectIds.RegisterNodesRequest_Encoding_DefaultBinary: "RegisterNodes",
     ua.ObjectIds.UnregisterNodesRequest_Encoding_DefaultBinary: "UnregisterNodes",
 }
+
+
+# Longest certificate (bytes) or string (characters) copied into an event.
+MAX_LOGGED_BYTES = 4096
+MAX_LOGGED_CHARS = 256
+
+
+def printable(text: str) -> str:
+    """Cap attacker text and make it valid UTF-8 for the log sinks."""
+    raw = text[:MAX_LOGGED_CHARS].encode("utf-8", "surrogateescape")
+    return raw.decode("utf-8", "backslashreplace")
 
 
 def _is_peer_disconnect(exc: BaseException) -> bool:
@@ -99,19 +115,37 @@ class LoggingUaProcessor(UaProcessor):
     ):
         super().__init__(internal_server, transport, limits)
         self._conpot_session = session
+        self._policies = []
+
+    def set_policies(self, policies):
+        self._policies = policies
+        super().set_policies(policies)
 
     async def process(self, header, body):
         if header.MessageType == ua.MessageType.Hello:
             self._conpot_session.log_event(event_type="REQUEST", request="Hello")
         elif header.MessageType == ua.MessageType.SecureOpen:
-            self._conpot_session.log_event(
-                event_type="REQUEST", request="OpenSecureChannel"
-            )
+            self._open_request(body)
         elif header.MessageType == ua.MessageType.SecureClose:
             self._conpot_session.log_event(
                 event_type="REQUEST", request="CloseSecureChannel"
             )
         return await super().process(header, body)
+
+    def _open_request(self, body):
+        """Log the security a client asks for and refuse a policy not offered."""
+        algorithm = struct_from_binary(ua.AsymmetricAlgorithmHeader, body.copy())
+        uri = algorithm.SecurityPolicyURI or ""
+        event = {"security_policy": printable(uri)}
+        if algorithm.SenderCertificate:
+            event["client_certificate"] = algorithm.SenderCertificate[
+                :MAX_LOGGED_BYTES
+            ].hex()
+        self._conpot_session.log_event(
+            event_type="REQUEST", request="OpenSecureChannel", **event
+        )
+        if not any(policy.matches(uri) for policy in self._policies):
+            raise ua.uaerrors.BadSecurityPolicyRejected()
 
     async def process_message(self, seqhdr, body):
         peek = body.copy()
@@ -122,6 +156,26 @@ class LoggingUaProcessor(UaProcessor):
         except Exception:
             logger.debug("Could not peek OPC UA service typeid", exc_info=True)
         return await super().process_message(seqhdr, body)
+
+
+def _send_error(writer, session, header, frame, exc) -> None:
+    """Tell the client why its message ends the connection (OPC 10000-6, 7.1.5)."""
+    if isinstance(exc, ua.UaStatusCodeError):
+        code = exc.code
+    elif header.MessageType in (ua.MessageType.Hello, ua.MessageType.Error):
+        code = ua.StatusCodes.BadTcpInternalError
+    else:
+        # One answer for every other failure, so it does not help an oracle.
+        code = ua.StatusCodes.BadSecurityChecksFailed
+    status = ua.StatusCode(code)
+    logger.warning("OPC UA message refused: %s, %r (%s)", status.name, exc, session.id)
+    session.log_event(
+        event_type="MALFORMED",
+        request=frame[:MAX_LOGGED_BYTES].hex(),
+        error=status.name,
+    )
+    error = ua.ErrorMessage(status, status.name)
+    writer.write(uatcp_to_binary(ua.MessageType.Error, error))
 
 
 async def run_opcua_session(
@@ -178,7 +232,7 @@ async def run_opcua_session(
                 except Exception as exc:
                     if _is_peer_disconnect(exc):
                         return
-                    logger.exception("OPC UA processor error (%s)", session.id)
+                    _send_error(writer, session, header, buffer[:needed], exc)
                     return
                 buffer = buffer[needed:]
                 if not keep_going:
