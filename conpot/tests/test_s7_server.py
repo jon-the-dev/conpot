@@ -1103,3 +1103,58 @@ class TestS7Server(unittest.TestCase):
         self.assertEqual(len(store.numbers("A")), MAX_DOWNLOADED_BLOCKS)
         # Template blocks are not pushed out
         self.assertEqual(len(store.numbers("8")), 1)
+
+    def _setup(self, sock, calling, called, pdu_size):
+        params = pack("!BBHHH", 0xF0, 0, calling, called, pdu_size)
+        reply = self._job(sock, params)
+        self.assertEqual((reply[0], reply[2]), (3, 0))
+        return unpack("!xxHHH", reply[3])
+
+    def test_pdu_size_is_capped(self):
+        """S7-300 CPUs answer 240, whatever larger size is requested."""
+        sock = self._handshaked_socket()
+        # The first three are captured (github.com/gymgit/s7-pcaps)
+        for request, expected in (
+            ((1, 1, 480), (1, 1, 240)),
+            ((1, 1, 1920), (1, 1, 240)),
+            ((1, 3, 240), (1, 2, 240)),
+            ((1, 1, 0xFFFF), (1, 1, 240)),
+            ((1, 1, 0), (1, 1, 240)),
+        ):
+            with self.subTest(request):
+                self.assertEqual(self._setup(sock, *request), expected)
+        # 14 bytes of header and parameters, 4 of item header
+        for size, error in ((222, 0), (223, 0x8500)):
+            item = s7comm_client.s7._var_item(0x84, 1, 0, size)
+            self.assertEqual(self._job(sock, b"\x04\x01" + item)[2], error)
+        sock.close()
+
+    def test_pdu_size_from_the_template(self):
+        self.s7_instance.cpu.max_pdu_size = 480
+        sock = self._handshaked_socket()
+        self.assertEqual(self._setup(sock, 1, 1, 960)[2], 480)
+        self.assertEqual(self._setup(sock, 1, 1, 400)[2], 400)
+        sock.close()
+
+    def test_long_szl_is_fragmented(self):
+        """Replay how Snap7 read SZL 0x001C from a CPU 315-2 PN/DP."""
+        sock = self._handshaked_socket()
+        request = bytes.fromhex("0001120411440100")
+        item = bytes.fromhex("ff090004001c0000")
+        follow_up = bytes.fromhex("000112081244010000000000")
+        first = self._userdata(sock, request, item)
+        self.assertEqual(first[3][:7], bytes.fromhex("00011208128401"))
+        unit_reference, more = first[3][8], first[3][9]
+        self.assertNotEqual(unit_reference, 0)
+        self.assertEqual((more, len(first[4]) - 4), (1, 214))
+        # Another request in between does not disturb the rest
+        self._assert_db_read_works(sock)
+        second = self._userdata(sock, follow_up)
+        self.assertEqual(second[3][8:], bytes([unit_reference, 0, 0, 0]))
+        body = first[4][4:] + second[4][4:]
+        size, count = unpack("!HH", body[4:8])
+        self.assertEqual(len(body), 8 + size * count)
+        # Nothing left to ask for
+        reply = self._userdata(sock, follow_up)
+        self.assertEqual(unpack("!H", reply[3][10:])[0], 0x8401)
+        sock.close()

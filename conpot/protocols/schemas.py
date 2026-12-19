@@ -168,6 +168,7 @@ s7comm = Schema(
             "host": str,
             "port": int,
             Optional("tsaps"): [int],
+            Optional("max_pdu_size"): And(int, lambda size: 240 <= size <= 960),
             Optional("data_fs_subdir"): str,
             Optional("max_upload_size"): int,
             Optional("max_total_upload_size"): int,

@@ -25,7 +25,7 @@ from conpot.protocols.s7comm.cotp import COTP_ConnectionConfirm
 from conpot.protocols.s7comm.exceptions import ParseException
 from conpot.protocols.s7comm.s7 import S7
 from conpot.protocols.s7comm.s7_blocks import S7BlockStore
-from conpot.protocols.s7comm.s7_cpu import S7CPU, S7Connection
+from conpot.protocols.s7comm.s7_cpu import DEFAULT_PDU_SIZE, S7CPU, S7Connection
 from conpot.protocols.s7comm.s7_memory_map import S7MemoryMap
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
@@ -71,6 +71,7 @@ class S7Server(object):
             protection.get("password", ""),
             S7BlockStore(template, data_fs),
         )
+        self.cpu.max_pdu_size = template.get("max_pdu_size", DEFAULT_PDU_SIZE)
         self.server = None
         S7.ssl_lists = self.ssl_lists
         S7.ssl_versions = self.ssl_versions

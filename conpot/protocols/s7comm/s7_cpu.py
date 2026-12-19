@@ -29,9 +29,8 @@ _EVENTS_PG_WARM_RESTART = (
     bytes.fromhex("4302ff68c700000008147714"),
 )
 
-# PDU size of S7-300 CPUs, and the largest one clients ask for
+# PDU size the captured S7-300 CPUs grant, whatever the client asks for
 DEFAULT_PDU_SIZE = 240
-MAX_PDU_SIZE = 960
 
 # Operating modes in SZL 0x0424
 _MODE_STOP = 0x04
@@ -61,6 +60,7 @@ class S7CPU(object):
     """
 
     def __init__(self, protection_level=1, password="", blocks=None):
+        self.max_pdu_size = DEFAULT_PDU_SIZE
         self.blocks = blocks  # S7BlockStore
         self.protection_level = protection_level
         self.password = password
@@ -126,15 +126,34 @@ class S7Connection(object):
         self.upload = None  # BlockUpload
         self.download = None  # BlockDownload
         self._request_id = 0
+        self._unit_reference = 0
+        self._fragments = None
 
     def next_request_id(self):
         """ID for a job the CPU sends to the client."""
         self._request_id = self._request_id % 0xFFFF + 1
         return self._request_id
 
-    def negotiated(self, pdu_size):
-        """Remember the PDU size, within what S7 devices use."""
-        self.pdu_size = min(max(pdu_size, DEFAULT_PDU_SIZE), MAX_PDU_SIZE)
+    def negotiate(self, pdu_size):
+        """Return the PDU size granted for the requested one."""
+        self.pdu_size = max(min(pdu_size, self.cpu.max_pdu_size), DEFAULT_PDU_SIZE)
+        return self.pdu_size
+
+    def start_fragments(self, function, data):
+        """Keep a userdata reply that takes several fragments.
+
+        A client reads one long reply at a time, so a new one replaces it.
+        """
+        self._unit_reference = self._unit_reference % 0xFF + 1
+        self._fragments = (function, data)
+
+    def next_fragment(self, function, size):
+        """Return (unit reference, piece, True if more follow), or None."""
+        if self._fragments is None or self._fragments[0] != function:
+            return None
+        piece, rest = self._fragments[1][:size], self._fragments[1][size:]
+        self._fragments = (function, rest) if rest else None
+        return self._unit_reference, piece, bool(rest)
 
     def may_access(self, required_level):
         """True if functions refused from ``required_level`` on are allowed."""

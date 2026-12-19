@@ -96,8 +96,10 @@ _PROTECTED_JOBS = {
     0x1D: 3,  # start upload
 }
 
-# Largest reply to a Read VAR request
-MAX_PDU_BYTES = 960
+# Parallel jobs the captured CPUs grant at most
+MAX_PARALLEL_JOBS = 2
+# Bytes of a userdata reply that are not its body: header, parameters, data head
+_USERDATA_OVERHEAD = 26
 
 # Item return codes. 0x03 (write to timers and counters) and 0x0A (missing DB)
 # were captured from S7-300 CPUs (github.com/gymgit/s7-pcaps,
@@ -166,7 +168,9 @@ _MODULE_IDENTIFICATION_INDEXES = (1, 6, 7, 0x81)
 _CPU_MODULE_TYPE_CLASS = 0x00C0
 
 
-def _userdata_response_params(group, subfunction, sequence=0x01, error_code=0x0000):
+def _userdata_response_params(
+    group, subfunction, error_code=0x0000, unit_reference=0, more=False
+):
     """Userdata parameter block for a response (12 bytes).
 
     The length byte announces 8 trailing bytes, so the data unit reference,
@@ -182,9 +186,9 @@ def _userdata_response_params(group, subfunction, sequence=0x01, error_code=0x00
         0x12,  # method: response
         0x80 | group,  # type 8 (response) | function group
         subfunction,
-        sequence,  # sequence number
-        0x00,  # data unit reference number
-        0x00,  # last data unit (0x00 = yes)
+        0x01,  # sequence number
+        unit_reference,  # of a reply in several fragments, else 0
+        more,  # last data unit (0x00 = yes)
         error_code,
     )
 
@@ -377,8 +381,7 @@ class S7(object):
         if self.param == 0xF0:
             if len(self.parameters) != 8:
                 raise S7RequestError(ERROR_WRONG_FRAME, "malformed setup")
-            self._connection.negotiated(unpack("!H", self.parameters[6:8])[0])
-            return self.parameters, b""
+            return self.setup_communication()
         required_level = _PROTECTED_JOBS.get(self.param)
         if required_level and not self._connection.may_access(required_level):
             raise S7RequestError(ERROR_PROTECTED, "refused by the protection level")
@@ -387,6 +390,21 @@ class S7(object):
         if self.param == 0x29:
             return self.plc_stop_signal(current_client)
         return self.param_mapping[self.param][1]()
+
+    def setup_communication(self):
+        """Grant at most the parallel jobs and PDU size of the emulated CPU."""
+        _, calling, called, pdu_size = unpack("!HHHH", self.parameters)
+        return (
+            pack(
+                "!BBHHH",
+                0xF0,
+                0,
+                min(calling, MAX_PARALLEL_JOBS),
+                min(called, MAX_PARALLEL_JOBS),
+                self._connection.negotiate(pdu_size),
+            ),
+            b"",
+        )
 
     def _handle_userdata(self):
         if len(self.parameters) < 8:
@@ -402,8 +420,30 @@ class S7(object):
             (0x05, 0x01): self.set_password,
             (0x05, 0x02): self.clear_password,
         }
-        handler = handlers.get((group, subfunction), self.request_not_implemented)
-        return handler()
+        function = (group, subfunction)
+        if function not in handlers:
+            return self.request_not_implemented()
+        # Method 0x12: the client asks for the next fragment of a reply
+        if self.parameters[4] == 0x12:
+            return self._next_fragment(function)
+        params, data = handlers[function]()
+        body_size = self._connection.pdu_size - _USERDATA_OVERHEAD
+        if len(data) - 4 <= body_size:
+            return params, data
+        self._connection.start_fragments(function, data[4:])
+        return self._next_fragment(function)
+
+    def _next_fragment(self, function):
+        fragment = self._connection.next_fragment(
+            function, self._connection.pdu_size - _USERDATA_OVERHEAD
+        )
+        if fragment is None:
+            raise S7RequestError(ERROR_SEQUENCE, "no reply to continue")
+        unit_reference, body, more = fragment
+        params = _userdata_response_params(
+            *function, unit_reference=unit_reference, more=more
+        )
+        return params, pack("!BBH", S7_ITEM_OK, 0x09, len(body)) + body
 
     def _userdata_response(self, body):
         params = _userdata_response_params(
@@ -698,7 +738,7 @@ class S7(object):
             response_data += chunk
             # 12 byte header, 2 byte parameters. UNVERIFIED: the error code a
             # real CPU sends; Snap7 expects this one.
-            if 14 + len(response_data) > MAX_PDU_BYTES:
+            if 14 + len(response_data) > self._connection.pdu_size:
                 raise S7RequestError(ERROR_WRONG_FRAME, "reply exceeds the PDU size")
         return pack("!BB", 0x04, len(items)), response_data
 
