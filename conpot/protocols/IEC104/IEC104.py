@@ -19,14 +19,27 @@ import threading
 import time
 
 import natsort
+from scapy.packet import Raw
 
-from conpot.protocols.IEC104.DeviceDataController import addr_in_hex, inro_response
+from conpot.protocols.IEC104.DeviceDataController import (
+    addr_in_hex,
+    hex_in_addr,
+    inro_response,
+)
 from conpot.protocols.IEC104.i_frames_check import *
 import conpot.core as conpot_core
-from .errors import Timeout_t1
+from .errors import FrameError, Timeout_t1
 from .frames import *
 
 logger = logging.getLogger(__name__)
+
+TYPE_NAMES = {number: name for name, number in TypeIdentification.items()}
+
+# Highest bit of a command qualifier (S/E): the command only selects the object.
+QOC_SELECT = 0x20
+
+# i_frame control fields (6) and the ASDU header (6)
+ASDU_BODY = 12
 
 
 class ProtocolTimeout:
@@ -104,9 +117,9 @@ class IEC104(object):
                         self.allow_DT = True
                         yield self.send_104frame(STARTDT_con)
                         # === If buffered data, send
-                        if self.send_buffer:
-                            for pkt in self.send_buffer:
-                                yield self.send_104frame(pkt)
+                        pending, self.send_buffer = self.send_buffer, []
+                        for pkt in pending:
+                            yield self.send_104frame(pkt)
                     # STARTDT_con
                     elif frame[2] == 0x0B:
                         logger.info(
@@ -242,42 +255,28 @@ class IEC104(object):
         )
 
         frame_length = len(frame)
-        try:
-            if container.getfieldval("LenAPDU") != frame_length - 2:
-                raise InvalidFieldValueException(
-                    "Wrong length for i_frame packet! (%s)", self.session_id
-                )
-            self.telegram_count += 1
-            recv_snr = container.getfieldval("RecvSeq")
+        if frame_length < ASDU_BODY or frame[1] != frame_length - 2:
+            raise FrameError("I-frame of %d bytes has no complete ASDU" % frame_length)
+        self.telegram_count += 1
+        recv_snr = container.getfieldval("RecvSeq")
 
-            # Figure 11
-            if container.getfieldval("SendSeq") == self.rsn:
-                self.recvseq_increment()
-            else:
-                logger.error(
-                    "Sequence error, send s_frame for last correct packet. Then disconnect. (%s)",
-                    self.session_id,
-                )
-                # Better solution exists..
-                self._cancel_t2()
-                # Original code evaluated disconnect() immediately (spawn_later
-                # was given the return value). Keep that disconnect timing.
-                self.disconnect()
-                return self.send_104frame(s_frame(RecvSeq=self.rsn))
+        # Figure 11
+        if container.getfieldval("SendSeq") != self.rsn:
+            # Better solution exists..
+            yield self.send_104frame(s_frame())
+            raise FrameError("send sequence number out of order")
+        self.recvseq_increment()
 
-            # All packets up to recv_snr-1 are acknowledged
-            if self.sentmsgs:
-                temp_list = []
-                for x in self.sentmsgs:
-                    if x.name != "i_frame" or x.getfieldval("SendSeq") >= recv_snr:
-                        if isinstance(x, frame_object_with_timer):
-                            temp_list.append(x)
-                    else:
-                        x.cancel_t1()
-                self.sentmsgs = temp_list
-
-        except InvalidFieldValueException as ex:
-            logger.warning("InvalidFieldValue: %s. (%s)", ex, self.session_id)
+        # All packets up to recv_snr-1 are acknowledged
+        if self.sentmsgs:
+            temp_list = []
+            for x in self.sentmsgs:
+                if x.name != "i_frame" or x.getfieldval("SendSeq") >= recv_snr:
+                    if isinstance(x, frame_object_with_timer):
+                        temp_list.append(x)
+                else:
+                    x.cancel_t1()
+            self.sentmsgs = temp_list
 
         # Send S_Frame at w telegrams or (re)start timer T2
         resp_frame = s_frame()
@@ -288,40 +287,83 @@ class IEC104(object):
             self.t2_caller.daemon = True
             self.t2_caller.start()
         if self.telegram_count >= self.w:
-            return self.send_104frame(resp_frame)
+            yield self.send_104frame(resp_frame)
 
+        yield from self.handle_asdu(container, frame[ASDU_BODY:])
+
+    def handle_asdu(self, container, body):
         common_address = self.device_data_controller.common_address
         type_id = container.getfieldval("TypeID")
         request_coa = container.getfieldval("COA")
 
-        # 45: Single command
-        if type_id == TypeIdentification["C_SC_NA_1"] and request_coa == common_address:
-            return self.handle_single_command45(container)
+        cause = container.getfieldval("COT")
 
-        # 46: Double command
-        elif (
-            type_id == TypeIdentification["C_DC_NA_1"] and request_coa == common_address
-        ):
-            return self.handle_double_command46(container)
+        handlers = {
+            TypeIdentification["C_SC_NA_1"]: self.handle_single_command45,
+            TypeIdentification["C_DC_NA_1"]: self.handle_double_command46,
+            TypeIdentification["C_SE_NB_1"]: self.handle_setpointscaled_command49,
+            TypeIdentification["C_SE_NC_1"]: self.handle_setpointfloatpoint_command50,
+            TypeIdentification["C_IC_NA_1"]: self.handle_inro_command100,
+        }
+        broadcast = request_coa == 0xFFFF and type_id == TypeIdentification["C_IC_NA_1"]
 
-        # 49: Setpoint command, scaled value
-        elif (
-            type_id == TypeIdentification["C_SE_NB_1"] and request_coa == common_address
+        # Order and P/N=1 of the rejections follow the lib60870 slave.
+        if request_coa != common_address and not broadcast:
+            return [self.mirror_asdu(container, body, cause=46, negative=1)]
+        if type_id not in handlers:
+            return [self.mirror_asdu(container, body, cause=44, negative=1)]
+        if cause not in (6, 8):
+            return [self.mirror_asdu(container, body, cause=45, negative=1)]
+        if cause == 8 and type_id in (
+            TypeIdentification["C_SC_NA_1"],
+            TypeIdentification["C_DC_NA_1"],
         ):
-            return self.handle_setpointscaled_command49(container)
+            # Deactivation cancels a selection; nothing is stored, so just confirm it.
+            return [self.mirror_asdu(container, body, cause=9)]
+        return handlers[type_id](container)
 
-        # 50: Setpoint command, short floating point value
-        elif (
-            type_id == TypeIdentification["C_SE_NC_1"] and request_coa == common_address
-        ):
-            return self.handle_setpointfloatpoint_command50(container)
+    def mirror_asdu(self, container, body, cause, negative=0):
+        """Return the received ASDU with another cause of transmission."""
+        head = container.getlayer(asdu_head)
+        return self.send_104frame(
+            i_frame()
+            / asdu_head(
+                TypeID=head.TypeID,
+                SQ=head.SQ,
+                NoO=head.NoO,
+                T=head.T,
+                PN=negative,
+                COT=cause,
+                OrigAddr=head.OrigAddr,
+                COA=head.COA,
+            )
+            / Raw(body)
+        )
 
-        # 100: (General-) Interrogation command
-        elif type_id == TypeIdentification["C_IC_NA_1"] and request_coa in (
-            common_address,
-            0xFFFF,
-        ):
-            return self.handle_inro_command100(container)
+    @staticmethod
+    def describe_frame(frame):
+        """Decode a received frame for the session log; None for plain acknowledgements."""
+        if frame[2] & 0x03 == 0x01:
+            return None
+        if frame[2] & 0x01:
+            name = u_list.get(hex(frame[2]), "u_frame_%#04x" % frame[2])
+            return {"service": name.upper()}
+        if len(frame) < ASDU_BODY:
+            return {"service": "i_frame"}
+        type_id = frame[6]
+        info = {
+            "service": TYPE_NAMES.get(type_id, "type_%d" % type_id),
+            "cause": frame[8] & 0x3F,
+            "common_address": int.from_bytes(frame[10:12], "little"),
+        }
+        if len(frame) >= ASDU_BODY + 3:
+            address = int.from_bytes(frame[12:15], "little")
+            info["object_address"] = address
+            info["object_name"] = hex_in_addr(address)
+        if type_id in (45, 46) and len(frame) > ASDU_BODY + 3:
+            info["value"] = frame[15] & (1 if type_id == 45 else 3)
+            info["select"] = bool(frame[15] & 0x80)
+        return info
 
     def send_104frame(self, frame):
         # send s_frame
@@ -344,7 +386,8 @@ class IEC104(object):
                 self._cancel_t2()
                 frame.SendSeq = self.ssn
                 frame.RecvSeq = self.rsn
-                frame.COA = self.device_data_controller.common_address
+                if frame.COT != 46:  # unknown common address: mirror the one we got
+                    frame.COA = self.device_data_controller.common_address
                 self.increment_sendseq()
                 self.telegram_count = 0
                 iframe = frame_object_with_timer(frame)
@@ -407,6 +450,7 @@ class IEC104(object):
             cause_of_transmission = int(container.getfieldval("COT"))
             info_obj_addr = container.getfieldval("IOA")
             field_val = container.getfieldval("SCS")
+            qoc = container.getfieldval("QOC")
             if cause_of_transmission == 6:
                 obj = self.device_data_controller.get_object_from_reg(
                     info_obj_addr
@@ -418,10 +462,12 @@ class IEC104(object):
                         act_con = (
                             i_frame()
                             / asdu_head(COT=7)
-                            / asdu_infobj_45(IOA=info_obj_addr, SCS=field_val)
+                            / asdu_infobj_45(IOA=info_obj_addr, QOC=qoc, SCS=field_val)
                         )
                         check_asdu_45(act_con, "m")
                         yield self.send_104frame(act_con)
+                        if qoc & QOC_SELECT:
+                            return
 
                         # === Get related info object if exists
                         obj_rel_addr = obj.relation
@@ -449,7 +495,7 @@ class IEC104(object):
                         act_term = (
                             i_frame()
                             / asdu_head(COT=10)
-                            / asdu_infobj_45(IOA=info_obj_addr, SCS=field_val)
+                            / asdu_infobj_45(IOA=info_obj_addr, QOC=qoc, SCS=field_val)
                         )
                         check_asdu_45(act_term, "m")
                         yield self.send_104frame(act_term)
@@ -458,7 +504,7 @@ class IEC104(object):
                         act_con = (
                             i_frame()
                             / asdu_head(PN=1, COT=7)
-                            / asdu_infobj_45(IOA=info_obj_addr, SCS=field_val)
+                            / asdu_infobj_45(IOA=info_obj_addr, QOC=qoc, SCS=field_val)
                         )
                         check_asdu_45(act_con, "m")
                         yield self.send_104frame(act_con)
@@ -466,8 +512,8 @@ class IEC104(object):
                     # === unknown info obj address, object not found (or no reply?)
                     bad_addr = (
                         i_frame()
-                        / asdu_head(COT=47)
-                        / asdu_infobj_45(IOA=info_obj_addr, SCS=field_val)
+                        / asdu_head(PN=1, COT=47)
+                        / asdu_infobj_45(IOA=info_obj_addr, QOC=qoc, SCS=field_val)
                     )
                     check_asdu_45(bad_addr, "m")
                     yield self.send_104frame(bad_addr)
@@ -484,6 +530,7 @@ class IEC104(object):
             cause_of_transmission = int(container.getfieldval("COT"))
             info_obj_addr = container.getfieldval("IOA")
             field_val = container.getfieldval("DCS")
+            qoc = container.getfieldval("QOC")
             if cause_of_transmission == 6:
                 obj = self.device_data_controller.get_object_from_reg(
                     info_obj_addr
@@ -495,10 +542,12 @@ class IEC104(object):
                         act_con = (
                             i_frame()
                             / asdu_head(COT=7)
-                            / asdu_infobj_46(IOA=info_obj_addr, DCS=field_val)
+                            / asdu_infobj_46(IOA=info_obj_addr, QOC=qoc, DCS=field_val)
                         )
                         check_asdu_46(act_con, "m")
                         yield self.send_104frame(act_con)
+                        if qoc & QOC_SELECT:
+                            return
 
                         # === Get related info object if exists
                         obj_rel_addr = obj.relation
@@ -526,7 +575,7 @@ class IEC104(object):
                         act_term = (
                             i_frame()
                             / asdu_head(COT=10)
-                            / asdu_infobj_46(IOA=info_obj_addr, DCS=field_val)
+                            / asdu_infobj_46(IOA=info_obj_addr, QOC=qoc, DCS=field_val)
                         )
                         check_asdu_46(act_term, "m")
                         yield self.send_104frame(act_term)
@@ -535,7 +584,7 @@ class IEC104(object):
                         act_con = (
                             i_frame()
                             / asdu_head(PN=1, COT=7)
-                            / asdu_infobj_46(IOA=info_obj_addr, DCS=field_val)
+                            / asdu_infobj_46(IOA=info_obj_addr, QOC=qoc, DCS=field_val)
                         )
                         check_asdu_46(act_con, "m")
                         yield self.send_104frame(act_con)
@@ -543,8 +592,8 @@ class IEC104(object):
                     # === unknown info obj address, object not found
                     bad_addr = (
                         i_frame()
-                        / asdu_head(COT=47)
-                        / asdu_infobj_46(IOA=info_obj_addr, DCS=field_val)
+                        / asdu_head(PN=1, COT=47)
+                        / asdu_infobj_46(IOA=info_obj_addr, QOC=qoc, DCS=field_val)
                     )
                     check_asdu_46(bad_addr, "m")
                     yield self.send_104frame(bad_addr)
@@ -561,6 +610,7 @@ class IEC104(object):
             cause_of_transmission = int(container.getfieldval("COT"))
             info_obj_addr = container.getfieldval("IOA")
             field_val = container.getfieldval("SVA")
+            qos = container.getfieldval("QOS")
             if cause_of_transmission == 6:
                 obj = self.device_data_controller.get_object_from_reg(
                     info_obj_addr
@@ -572,10 +622,12 @@ class IEC104(object):
                         act_con = (
                             i_frame()
                             / asdu_head(COT=7)
-                            / asdu_infobj_49(IOA=info_obj_addr, SVA=field_val)
+                            / asdu_infobj_49(IOA=info_obj_addr, SVA=field_val, QOS=qos)
                         )
                         check_asdu_49(act_con, "m")
                         yield self.send_104frame(act_con)
+                        if qos.seq:
+                            return
 
                         # === Get related info object if exists
                         obj_rel_addr = obj.relation
@@ -603,7 +655,7 @@ class IEC104(object):
                         act_term = (
                             i_frame()
                             / asdu_head(COT=10)
-                            / asdu_infobj_49(IOA=info_obj_addr, SVA=field_val)
+                            / asdu_infobj_49(IOA=info_obj_addr, SVA=field_val, QOS=qos)
                         )
                         check_asdu_49(act_term, "m")
                         yield self.send_104frame(act_term)
@@ -612,7 +664,7 @@ class IEC104(object):
                         act_con = (
                             i_frame()
                             / asdu_head(PN=1, COT=7)
-                            / asdu_infobj_49(IOA=info_obj_addr, SVA=field_val)
+                            / asdu_infobj_49(IOA=info_obj_addr, SVA=field_val, QOS=qos)
                         )
                         check_asdu_49(act_con, "m")
                         yield self.send_104frame(act_con)
@@ -620,8 +672,8 @@ class IEC104(object):
                     # === unknown info obj address, object not found
                     bad_addr = (
                         i_frame()
-                        / asdu_head(COT=47)
-                        / asdu_infobj_49(IOA=info_obj_addr, SVA=field_val)
+                        / asdu_head(PN=1, COT=47)
+                        / asdu_infobj_49(IOA=info_obj_addr, SVA=field_val, QOS=qos)
                     )
                     check_asdu_49(bad_addr, "m")
                     yield self.send_104frame(bad_addr)
@@ -638,6 +690,7 @@ class IEC104(object):
             cause_of_transmission = int(container.getfieldval("COT"))
             info_obj_addr = container.getfieldval("IOA")
             field_val = container.getfieldval("FPNumber")
+            qos = container.getfieldval("QOS")
             if cause_of_transmission == 6:
                 obj = self.device_data_controller.get_object_from_reg(
                     info_obj_addr
@@ -649,10 +702,14 @@ class IEC104(object):
                         act_con = (
                             i_frame()
                             / asdu_head(COT=7)
-                            / asdu_infobj_50(IOA=info_obj_addr, FPNumber=field_val)
+                            / asdu_infobj_50(
+                                IOA=info_obj_addr, FPNumber=field_val, QOS=qos
+                            )
                         )
                         check_asdu_50(act_con, "m")
                         yield self.send_104frame(act_con)
+                        if qos.seq:
+                            return
 
                         # === Get related info object if exists
                         obj_rel_addr = obj.relation
@@ -681,7 +738,9 @@ class IEC104(object):
                         act_term = (
                             i_frame()
                             / asdu_head(COT=10)
-                            / asdu_infobj_50(IOA=info_obj_addr, FPNumber=field_val)
+                            / asdu_infobj_50(
+                                IOA=info_obj_addr, FPNumber=field_val, QOS=qos
+                            )
                         )
                         check_asdu_50(act_term, "m")
                         yield self.send_104frame(act_term)
@@ -690,7 +749,9 @@ class IEC104(object):
                         act_con = (
                             i_frame()
                             / asdu_head(PN=1, COT=7)
-                            / asdu_infobj_50(IOA=info_obj_addr, FPNumber=field_val)
+                            / asdu_infobj_50(
+                                IOA=info_obj_addr, FPNumber=field_val, QOS=qos
+                            )
                         )
                         check_asdu_50(act_con, "m")
                         yield self.send_104frame(act_con)
@@ -698,8 +759,8 @@ class IEC104(object):
                     # === unknown info obj address, object not found
                     bad_addr = (
                         i_frame()
-                        / asdu_head(COT=47)
-                        / asdu_infobj_50(IOA=info_obj_addr, FPNumber=field_val)
+                        / asdu_head(PN=1, COT=47)
+                        / asdu_infobj_50(IOA=info_obj_addr, FPNumber=field_val, QOS=qos)
                     )
                     check_asdu_50(bad_addr, "m")
                     yield self.send_104frame(bad_addr)

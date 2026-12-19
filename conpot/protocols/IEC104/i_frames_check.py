@@ -169,6 +169,8 @@ def check_asdu_45(frame, direction):
 
 def check_asdu_46(frame, direction):
     check_command(frame, direction)
+    if direction == "c" and frame.getfieldval("LenAPDU") != 14:
+        raise InvalidFieldValueException("Illogical length")
 
 
 def check_asdu_47(frame, direction):

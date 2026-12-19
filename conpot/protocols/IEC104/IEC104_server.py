@@ -15,7 +15,6 @@
 # Foundation, Inc.,
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 import asyncio
-import errno
 import logging
 import socket
 import struct
@@ -26,7 +25,7 @@ from conpot.core.protocol_wrapper import conpot_protocol
 from conpot.protocols.IEC104.DeviceDataController import DeviceDataController
 from conpot.protocols.IEC104.IEC104 import IEC104, ProtocolTimeout
 from conpot.utils.asyncio_serve import serve_tcp_sync_handler
-from .errors import Timeout_t1, Timeout_t3
+from .errors import FrameError, Timeout_t1, Timeout_t3
 from .frames import TESTFR_act
 
 logger = logging.getLogger(__name__)
@@ -54,6 +53,7 @@ class IEC104Server(object):
         return max(0.01, min(waits))
 
     def _recv_or_timeout(self, sock, nbytes, iec104_handler, timeout_t3):
+        iec104_handler.raise_if_t1_expired()
         sock.settimeout(self._next_recv_timeout(iec104_handler, timeout_t3))
         try:
             return sock.recv(nbytes)
@@ -62,6 +62,35 @@ class IEC104Server(object):
             if timeout_t3 is not None and timeout_t3.expired():
                 raise Timeout_t3()
             return None
+
+    def _answer(self, iec104_handler, sock, session, request):
+        """Dispatch one APDU, send the replies and log the exchange."""
+        if len(request) < 6 or request[1] < 4:
+            session.log_event(event_type="REQUEST", request=request.hex())
+            raise FrameError("APDU of %d bytes is too short" % len(request))
+
+        sent = []
+        try:
+            if not request[2] & 0x01:
+                responses = iec104_handler.handle_i_frame(request)
+            elif not request[2] & 0x02:
+                iec104_handler.handle_s_frame(request)
+                responses = []
+            else:
+                responses = iec104_handler.handle_u_frame(request)
+            for response in responses:
+                if response:
+                    sock.sendall(response)
+                    sent.append(response)
+        finally:
+            decoded = iec104_handler.describe_frame(request)
+            if decoded:
+                session.log_event(
+                    event_type="REQUEST",
+                    request=request.hex(),
+                    response=b"".join(sent).hex(),
+                    **decoded,
+                )
 
     def handle(self, sock, address):
         sock.settimeout(self.timeout)
@@ -95,8 +124,6 @@ class IEC104Server(object):
                             )
                         if not request:
                             logger.info("IEC104 Station disconnected. (%s)", session.id)
-                            session.log_event(event_type="CONNECTION_LOST")
-                            iec104_handler.disconnect()
                             break
                         # Gather start + length bytes. An empty recv is EOF; without
                         # this check a single-byte write followed by close busy-loops
@@ -116,8 +143,6 @@ class IEC104Server(object):
                                 "header. (%s)",
                                 session.id,
                             )
-                            session.log_event(event_type="CONNECTION_LOST")
-                            iec104_handler.disconnect()
                             break
 
                         _, length = struct.unpack(">BB", request[:2])
@@ -137,8 +162,6 @@ class IEC104Server(object):
                                 "APDU. (%s)",
                                 session.id,
                             )
-                            session.log_event(event_type="CONNECTION_LOST")
-                            iec104_handler.disconnect()
                             break
 
                         # check if IEC 104 packet or for the first occurrence of the indication 0x68 for IEC 104
@@ -148,31 +171,7 @@ class IEC104Server(object):
 
                                 iec_request = request[index:]
                                 timeout_t3.cancel()
-                                response = None
-                                # check which frame type
-                                if not (iec_request[2] & 0x01):  # i_frame
-                                    response = iec104_handler.handle_i_frame(
-                                        iec_request
-                                    )
-                                elif iec_request[2] & 0x01 and not (
-                                    iec_request[2] & 0x02
-                                ):  # s_frame
-                                    iec104_handler.handle_s_frame(iec_request)
-                                elif iec_request[2] & 0x03:  # u_frame
-                                    response = iec104_handler.handle_u_frame(
-                                        iec_request
-                                    )
-                                else:
-                                    logger.warning(
-                                        "%s ---> No valid IEC104 type (%s)",
-                                        address,
-                                        session.id,
-                                    )
-
-                                if response:
-                                    for resp_packet in response:
-                                        if resp_packet:
-                                            sock.send(resp_packet)
+                                self._answer(iec104_handler, sock, session, iec_request)
                                 break
 
                     except Timeout_t3:
@@ -184,30 +183,17 @@ class IEC104Server(object):
                 except Timeout_t1:
                     logger.warning("T1 timed out. (%s)", session.id)
                     logger.info("IEC104 Station disconnected. (%s)", session.id)
-                    session.log_event(event_type="CONNECTION_LOST")
-                    iec104_handler.disconnect()
                     break
+        except FrameError as err:
+            logger.info("IEC104 frame error: %s (%s)", err, session.id)
+            session.log_event(error=str(err))
         except socket.timeout:
             logger.debug("Socket timeout, remote: %s. (%s)", address[0], session.id)
+        except socket.error as err:
+            logger.info("IEC104 Station disconnected: %s. (%s)", err, session.id)
+        finally:
             session.log_event(event_type="CONNECTION_LOST")
             iec104_handler.disconnect()
-        except socket.error as err:
-            if isinstance(err.args, tuple):
-                if err.errno == errno.EPIPE:
-                    # remote peer disconnected
-                    logger.info("IEC104 Station disconnected. (%s)", session.id)
-                    session.log_event(event_type="CONNECTION_LOST")
-                else:
-                    # determine and handle different error
-                    pass
-            else:
-                print(("socket error ", err))
-            iec104_handler.disconnect()
-        finally:
-            try:
-                sock.close()
-            except Exception:
-                pass
 
     async def start(self, host, port):
         self.host = host
