@@ -43,7 +43,8 @@ Template configuration
      - Bind address (shipped: ``0.0.0.0:4840``)
    * - ``timeout``
      - ``5``
-     - Idle read timeout in seconds (scanners that RST or hang)
+     - Idle read timeout in seconds (scanners that RST or hang). A client with
+       a subscription has until its session times out
    * - ``endpoint_path``
      - ``/conpot/server/``
      - Path component of the ``opc.tcp`` endpoint URL
@@ -120,6 +121,46 @@ Its data has ``username``, ``password``, ``password_encryption`` (the algorithm
 the client used, or null) and ``accepted``. Conpot decrypts the password first;
 if it can't, ``password`` is null and ``password_raw`` holds the bytes as hex.
 
+Limits
+~~~~~~
+
+The values are constants in ``conpot/protocols/opcua/limits.py``.
+
+.. list-table::
+   :header-rows: 1
+   :widths: 40 60
+
+   * - Limit
+     - Over the limit
+   * - 500 connections, 100 per source address
+     - The oldest one without a session is closed with
+       ``BadTcpNotEnoughResources``. The new one is, if there's no such
+   * - 30 seconds to activate a session
+     - Connection closed
+   * - 16 chunks of 65535 bytes per request
+     - ``BadRequestTooLarge``
+   * - 100000 decoded fields per request
+     - ``BadEncodingLimitsExceeded``
+   * - 200 sessions, 25 per source address
+     - ``BadTooManySessions``
+   * - 5 subscriptions per session
+     - ``BadTooManySubscriptions``
+   * - 5000 monitored items, 100 per session
+     - ``BadTooManyMonitoredItems`` for the items that don't fit
+   * - Nodes per request: 1000 for Read and TranslateBrowsePaths, 100 for
+       Write, Browse, Call and CreateMonitoredItems
+     - ``BadTooManyOperations``
+   * - 4096 characters in a written string
+     - ``BadOutOfRange``
+
+The server revises the session timeout to at most 60 seconds, the publishing
+interval to between 0.1 and 60 seconds, and the queue of a monitored item to at
+most 20 values. A session with subscriptions survives a lost connection until it
+times out, as the specification asks.
+
+A write must match the type of the variable and may not set a bad status code.
+NaN and infinity are valid doubles, so they are stored.
+
 Shipped variables (``opcua`` template)
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
@@ -165,8 +206,8 @@ Each TCP client gets an attack session. Typical ``event_type`` values:
 
 * ``NEW_CONNECTION`` / ``CONNECTION_LOST`` — connect and cleanup
 * ``REQUEST`` — Hello, OpenSecureChannel, CreateSession, Read, Browse, …
-* ``MALFORMED`` — a message that ended the connection, as hex, with the status
-  code sent to the client
+* ``MALFORMED`` — a message that could not be decoded or that ended the
+  connection, as hex, with the status code sent to the client
 
 Idle sockets time out after ``timeout`` seconds so banner scans do not leave
 sessions hung open.
@@ -180,6 +221,8 @@ Automated tests
 
 The suite covers connection logging, reading template variables with an
 asyncua client, concurrent clients, and peer RST cleanup.
+``conpot/tests/test_opcua_security.py`` covers security policies, logins and
+limits.
 
 Manual test: read a variable
 ----------------------------

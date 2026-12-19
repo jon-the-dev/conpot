@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 from asyncua import ua
@@ -28,6 +29,13 @@ from asyncua.ua.ua_binary import (
 )
 
 from conpot.protocols.opcua.internal_server import MAX_LOGGED_BYTES, printable
+from conpot.protocols.opcua.limits import (
+    LOGIN_TIMEOUT,
+    MAX_PUBLISH_REQUESTS,
+    MIN_SEND_BUFFER,
+    BoundedBuffer,
+    Connection,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -115,6 +123,9 @@ class LoggingUaProcessor(UaProcessor):
     async def process(self, header, body):
         if header.MessageType == ua.MessageType.Hello:
             self._conpot_session.log_event(event_type="REQUEST", request="Hello")
+            hello = struct_from_binary(ua.Hello, body.copy())
+            if hello.ReceiveBufferSize < MIN_SEND_BUFFER:
+                raise ua.uaerrors.BadTcpInternalError()
         elif header.MessageType == ua.MessageType.SecureOpen:
             self._open_request(body)
         elif header.MessageType == ua.MessageType.SecureClose:
@@ -138,18 +149,59 @@ class LoggingUaProcessor(UaProcessor):
         if not any(policy.matches(uri) for policy in self._policies):
             raise ua.uaerrors.BadSecurityPolicyRejected()
 
+    def open_secure_channel(self, algohdr, seqhdr, body):
+        super().open_secure_channel(algohdr, seqhdr, BoundedBuffer(bytes(body)))
+
+    def publish_request_limit(self, subscription_count):
+        return MAX_PUBLISH_REQUESTS
+
+    def idle_timeout(self, read_timeout):
+        """Seconds without a request before the connection is dropped.
+
+        A subscriber has nothing to say while its values don't change.
+        """
+        if self.session is not None and self.session.subscriptions():
+            return max(read_timeout, self.session.session_timeout)
+        return read_timeout
+
+    async def _drop_session(self):
+        """Close the session a second CreateSession would make unreachable."""
+        if self.session is not None:
+            if self._session_watchdog_task is not None:
+                self._session_watchdog_task.cancel()
+            await self.session.close_session()
+            self.session = None
+
     async def process_message(self, seqhdr, body):
-        peek = body.copy()
+        service = None
+        body = BoundedBuffer(bytes(body))
+        raw = bytes(body)[:MAX_LOGGED_BYTES]
+        peek = Buffer(bytes(body))
         try:
             typeid = nodeid_from_binary(peek)
             service = _SERVICE_NAMES.get(typeid.Identifier, f"Service:{typeid}")
-            self._conpot_session.log_event(event_type="REQUEST", request=service)
+            self._conpot_session.log_event(
+                event_type="REQUEST", request=printable(service)
+            )
         except Exception:
             logger.debug("Could not peek OPC UA service typeid", exc_info=True)
+        if service == "CreateSession":
+            await self._drop_session()
         try:
             return await super().process_message(seqhdr, body)
+        except ua.UaError as exc:
+            # asyncua answers these itself, except in the request header.
+            code = getattr(exc, "code", ua.StatusCodes.BadDecodingError)
+            fault = ua.ServiceFault()
+            fault.ResponseHeader.ServiceResult = ua.StatusCode(code)
+            self.send_response(0, seqhdr, fault)
+            return True
         finally:
             self._log_login()
+            if body.error is not None:
+                self._conpot_session.log_event(
+                    event_type="MALFORMED", request=raw.hex(), error=body.error
+                )
 
     def _log_login(self):
         login = getattr(self.session, "login", None)
@@ -160,7 +212,14 @@ class LoggingUaProcessor(UaProcessor):
             )
 
 
-def _send_error(writer, session, header, frame, exc) -> None:
+def send_error(writer, code) -> ua.StatusCode:
+    status = ua.StatusCode(code)
+    error = ua.ErrorMessage(status, status.name)
+    writer.write(uatcp_to_binary(ua.MessageType.Error, error))
+    return status
+
+
+def _refuse_message(writer, session, header, frame, exc) -> None:
     """Tell the client why its message ends the connection (OPC 10000-6, 7.1.5)."""
     if isinstance(exc, ua.UaStatusCodeError):
         code = exc.code
@@ -169,15 +228,13 @@ def _send_error(writer, session, header, frame, exc) -> None:
     else:
         # One answer for every other failure, so it does not help an oracle.
         code = ua.StatusCodes.BadSecurityChecksFailed
-    status = ua.StatusCode(code)
+    status = send_error(writer, code)
     logger.warning("OPC UA message refused: %s, %r (%s)", status.name, exc, session.id)
     session.log_event(
         event_type="MALFORMED",
         request=frame[:MAX_LOGGED_BYTES].hex(),
         error=status.name,
     )
-    error = ua.ErrorMessage(status, status.name)
-    writer.write(uatcp_to_binary(ua.MessageType.Error, error))
 
 
 async def run_opcua_session(
@@ -190,19 +247,31 @@ async def run_opcua_session(
     session,
     read_timeout: float,
     stop_event: asyncio.Event | None = None,
+    connection: Connection | None = None,
 ) -> None:
     """Read UA TCP frames and feed UaProcessor until disconnect or timeout."""
     transport = WriterTransport(writer)
     processor = LoggingUaProcessor(iserver, transport, limits, session)
     processor.set_policies(policies)
     buffer = b""
+    login_deadline = time.monotonic() + LOGIN_TIMEOUT
 
     try:
         while True:
             if stop_event is not None and stop_event.is_set():
                 break
+            logged_in = processor.session is not None and (
+                processor.session.is_activated()
+            )
+            if connection is not None:
+                connection.logged_in = logged_in
+            if not logged_in and time.monotonic() > login_deadline:
+                logger.info("OPC UA client never logged in. (%s)", session.id)
+                break
             try:
-                chunk = await asyncio.wait_for(reader.read(65535), timeout=read_timeout)
+                chunk = await asyncio.wait_for(
+                    reader.read(65535), timeout=processor.idle_timeout(read_timeout)
+                )
             except asyncio.TimeoutError:
                 logger.info("OPC UA idle timeout. (%s)", session.id)
                 break
@@ -234,13 +303,16 @@ async def run_opcua_session(
                 except Exception as exc:
                     if _is_peer_disconnect(exc):
                         return
-                    _send_error(writer, session, header, buffer[:needed], exc)
+                    _refuse_message(writer, session, header, buffer[:needed], exc)
                     return
                 buffer = buffer[needed:]
                 if not keep_going:
                     return
                 try:
-                    await writer.drain()
+                    await asyncio.wait_for(writer.drain(), timeout=read_timeout)
+                except asyncio.TimeoutError:
+                    logger.info("OPC UA client stopped reading. (%s)", session.id)
+                    return
                 except Exception as exc:
                     if _is_peer_disconnect(exc):
                         return
