@@ -23,16 +23,67 @@ ENIP only (dev helper; binds **60002** by default)::
 
     uv run python tools/start_protocol.py enip
 
+Tags and connections
+--------------------
+
+Clients reach a template tag through its CIP address (``addr``) or, as on a Logix
+controller, through its ``name``. Both use the same stored value, which lasts until
+Conpot restarts. ``size`` is the number of elements, or the capacity of a string.
+A write never changes the size of a tag.
+
+Supported on top of Get/Set Attribute:
+
+* Forward Open, Large Forward Open and Forward Close for explicit messages
+  (transport class 3), with 16 open connections per client
+* Read Tag and Write Tag, plain and fragmented, by name or Symbol instance
+* the tag list (Get Instance Attribute List on class ``0x6B``)
+* Multiple Service Packet with up to 100 services, and Unconnected Send
+
+A Multiple Service Packet inside another one, or an Unconnected Send inside either,
+is refused. Not supported: structures, program-scoped tags, Read Modify Write and
+cyclic I/O connections. CIP connections don't time out on their own; they end with
+the TCP connection.
+
+These replies have not been compared with a real controller:
+
+* the controller name (class ``0x64``) is the template's ``ProductName``; a real
+  controller has the project name there
+* the symbol address attributes (3 and 5) are zero
+* strings are listed as atomic ``SHORT_STRING`` or ``STRING`` tags, while Logix
+  strings are structures
+* a Multiple Service Packet with a failed service returns status ``0x1E``
+* data for an unknown connection gets encapsulation status ``0x0003``
+
 Automated tests
 ---------------
 
 ::
 
-    uv run pytest conpot/tests/test_enip_server.py -q
+    uv run pytest conpot/tests/ -k enip -q
 
 The suite covers List Services / Identity / Interfaces (TCP and UDP),
 Get/Set Attribute Single on tag ``22/1/1``, NOP keepalive, and a
 malformed TCP frame.
+
+Logged events
+-------------
+
+Each TCP connection (or UDP datagram) starts with ``NEW_CONNECTION`` and ends
+with one ``CONNECTION_CLOSED``. Every encapsulation message in between is one
+``REQUEST`` event:
+
+* ``request``: ``command``, ``session_handle``, ``length`` and the ``raw`` frame
+  as hex. SendRRData and SendUnitData add ``cip`` with the ``service`` code, the
+  parsed path (``tag``, ``class``, ``instance``, ``attribute``, ``element``), the
+  ``raw_path`` and the request ``data``. Tag writes also have ``data_type``,
+  ``elements`` and ``value``. Requests inside an Unconnected Send (``embedded``)
+  or a Multiple Service Packet (``services``) are decoded the same way.
+* ``response``: ``encapsulation_status``, the ``raw`` reply and, for CIP
+  requests, ``cip`` with ``status``, ``extended_status`` and ``data``. Messages
+  that get no reply have no ``response``.
+
+Hex fields hold at most the first 1024 bytes. A NOP adds an ``ENIP_NOP`` event.
+Bytes that never formed a complete frame are logged with an ``error``.
 
 Manual test: in-tree client
 ---------------------------
@@ -101,6 +152,22 @@ Default tags (``addr`` is class/instance/attribute)
      - REAL
      - 22/1/3
      - 0.1
+
+Manual test: pycomm3
+--------------------
+
+With `pycomm3 <https://pypi.org/project/pycomm3/>`_ installed in an environment of
+its own:
+
+.. code-block:: python
+
+    from pycomm3 import LogixDriver
+
+    with LogixDriver("127.0.0.1") as plc:
+        print(list(plc.tags))       # ['SCADA', 'TEXT', 'FLOAT']
+        print(plc.read("SCADA"))    # 100
+        plc.write("SCADA", 50)
+        print(plc.read("SCADA"))    # 50
 
 Manual test: nmap ``enip-info``
 -------------------------------

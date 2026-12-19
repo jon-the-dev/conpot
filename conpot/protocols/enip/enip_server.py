@@ -21,6 +21,11 @@ import socket
 
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
+from conpot.protocols.enip.enip_decode import (
+    capped_hex,
+    describe_reply,
+    describe_request,
+)
 from conpot.protocols.enip.enip_protocol import (
     EnipProtocol,
     build_dispatcher,
@@ -97,6 +102,27 @@ class EnipServer(object):
         dispatcher = build_dispatcher(identity, self.config.dtags)
         return EnipProtocol(dispatcher, identity, port)
 
+    def _log_exchange(self, session, address, frame, msg, response, is_nop):
+        reply = None
+        if response is not None:
+            reply = describe_reply(
+                response, self.protocol.try_parse(response, address)[0]
+            )
+        session.log_event(
+            event_type="REQUEST", request=describe_request(frame, msg), response=reply
+        )
+        if is_nop:
+            session.log_event(event_type="ENIP_NOP")
+            logger.info("Discarded EtherNet/IP NOP from %s", address)
+
+    @staticmethod
+    def _log_unfinished(session, data, event_type=None):
+        session.log_event(
+            event_type=event_type,
+            error="Incomplete EtherNet/IP frame",
+            request={"length": len(data), "raw": capped_hex(data)},
+        )
+
     def handle_tcp(self, sock, address):
         sock.settimeout(self.config.timeout)
         try:
@@ -136,16 +162,15 @@ class EnipServer(object):
                     break
                 accum.extend(chunk)
                 while True:
-                    msg, consumed = protocol.try_parse(bytes(accum), address)
+                    msg, consumed = protocol.try_parse(accum, address)
                     if msg is None:
                         break
+                    frame = bytes(accum[:consumed])
                     del accum[:consumed]
                     response, session_handle, is_nop = protocol.dispatch_message(
                         msg, session_handle, self.config.advertised_address or local[0]
                     )
-                    if is_nop:
-                        session.log_event(event_type="ENIP_NOP")
-                        logger.info("Discarded EtherNet/IP NOP from %s", address)
+                    self._log_exchange(session, address, frame, msg, response, is_nop)
                     if response is not None:
                         try:
                             sock.sendall(response)
@@ -157,8 +182,11 @@ class EnipServer(object):
                                 exc,
                             )
                             return
-                        session.log_event(event_type="CONNECTION_CLOSED")
         finally:
+            protocol.close_session(session_handle)
+            if accum:
+                self._log_unfinished(session, accum)
+            session.log_event(event_type="CONNECTION_CLOSED")
             sock.close()
 
     def handle_udp(self, data, address):
@@ -180,25 +208,25 @@ class EnipServer(object):
         accum = bytearray(data)
         try:
             while accum:
-                msg, consumed = protocol.try_parse(bytes(accum), address)
+                msg, consumed = protocol.try_parse(accum, address)
                 if msg is None:
                     # Incomplete / garbage datagram — drop remainder.
-                    session.log_event(event_type="CONNECTION_FAILED")
+                    self._log_unfinished(session, accum, "CONNECTION_FAILED")
                     return
+                frame = bytes(accum[:consumed])
                 del accum[:consumed]
                 response, session_handle, is_nop = protocol.dispatch_message(
                     msg, session_handle, self.config.advertised_address or local_addr
                 )
-                if is_nop:
-                    session.log_event(event_type="ENIP_NOP")
-                    logger.info("Discarded EtherNet/IP NOP from %s", address)
-                    continue
+                self._log_exchange(session, address, frame, msg, response, is_nop)
                 if response is not None:
                     self.server.sendto(response, address)
-                    session.log_event(event_type="CONNECTION_CLOSED")
         except Exception:
             logger.exception("ENIP UDP handling failed for %s", address)
             session.log_event(event_type="CONNECTION_FAILED")
+        finally:
+            protocol.close_session(session_handle)
+            session.log_event(event_type="CONNECTION_CLOSED")
 
     def handle(self, *args):
         if getattr(self, "_mode", None) == "udp":
