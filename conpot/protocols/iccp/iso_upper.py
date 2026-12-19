@@ -24,6 +24,8 @@ SESSION_ACCEPT = 0x0E
 SESSION_DATA_GT = 0x01  # Give Tokens
 SESSION_DATA_DT = 0x01  # Data Transfer (same SI; distinguished by position)
 
+MMS_APP_CONTEXT = bytes.fromhex("28ca220203")  # 1.0.9506.2.3
+
 
 def is_session_connect(payload: bytes) -> bool:
     return bool(payload) and payload[0] == SESSION_CONNECT
@@ -54,27 +56,28 @@ def _session_param(pi: int, value: bytes) -> bytes:
     return bytes([pi, 0xFF, (len(value) >> 8) & 0xFF, len(value) & 0xFF]) + value
 
 
-def build_initiate_accept() -> bytes:
+def build_initiate_accept(session_connect: bytes = b"") -> bytes:
     """Session ACCEPT + Presentation CPA + ACSE AARE + MMS Initiate-Response."""
     mms = build_initiate_response()
+    # Accept the application context the caller proposed.
+    app_context = bytes.fromhex("28ca220101")
+    if MMS_APP_CONTEXT in session_connect:
+        app_context = MMS_APP_CONTEXT
 
     # ACSE AARE (APPLICATION 1) with user-information carrying MMS.
     # Structure mirrors common IEC 61850 / TASE.2 called-endpoint replies.
     user_info_inner = encode_sequence(
         0x28,  # external
-        encode_sequence(
-            0x30,
-            encode_tag_length_value(0x06, bytes.fromhex("5101")),
-            encode_integer(0x02, 3),
-            encode_tag_length_value(0xA0, mms),
-        ),
+        encode_tag_length_value(0x06, bytes.fromhex("5101")),
+        encode_integer(0x02, 3),
+        encode_tag_length_value(0xA0, mms),
     )
     aare = encode_sequence(
         0x61,  # AARE APDU
         encode_tag_length_value(0x80, bytes.fromhex("0780")),
         encode_sequence(
             0xA1,
-            encode_tag_length_value(0x06, bytes.fromhex("28ca220101")),
+            encode_tag_length_value(0x06, app_context),
         ),
         encode_sequence(0xA2, encode_integer(0x02, 0)),
         encode_sequence(
@@ -89,34 +92,19 @@ def build_initiate_accept() -> bytes:
     )
     cpa_user = encode_tag_length_value(0x61, cpa_user)
 
-    cpa_body = (
-        encode_tag_length_value(0xA0, encode_tag_length_value(0x80, b"\x01"))
-        + encode_sequence(
-            0xA2,
-            encode_tag_length_value(0x80, bytes.fromhex("0780")),
-            encode_integer(0x81, 1),
-            encode_integer(0x82, 2),
-            encode_sequence(
-                0xA4,
-                encode_sequence(
-                    0x30,
-                    encode_integer(0x02, 1),
-                    encode_tag_length_value(0x06, bytes.fromhex("52010001")),
-                    encode_sequence(
-                        0x30, encode_tag_length_value(0x06, bytes.fromhex("5101"))
-                    ),
-                ),
-                encode_sequence(
-                    0x30,
-                    encode_integer(0x02, 3),
-                    encode_tag_length_value(0x06, bytes.fromhex("28ca220201")),
-                    encode_sequence(
-                        0x30, encode_tag_length_value(0x06, bytes.fromhex("5101"))
-                    ),
-                ),
-            ),
-        )
-        + cpa_user
+    # One acceptance (result 0, BER) per proposed context: ACSE and MMS.
+    accepted = encode_sequence(
+        0x30,
+        encode_integer(0x80, 0),
+        encode_tag_length_value(0x81, bytes.fromhex("5101")),
+    )
+    cpa_body = encode_sequence(
+        0xA0, encode_tag_length_value(0x80, b"\x01")
+    ) + encode_sequence(
+        0xA2,
+        encode_tag_length_value(0x80, bytes.fromhex("0780")),
+        encode_sequence(0xA5, accepted, accepted),
+        cpa_user,
     )
     presentation = encode_tag_length_value(0x31, cpa_body)
 

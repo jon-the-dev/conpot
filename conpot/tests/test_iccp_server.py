@@ -19,6 +19,7 @@ import pytest
 import conpot.core as conpot_core
 from conpot.protocols.iccp.ber import (
     decode_tlv,
+    encode_boolean,
     encode_integer,
     encode_null,
     encode_sequence,
@@ -491,3 +492,294 @@ class TestICCPServer(unittest.TestCase):
         self._send_and_close(
             bytes.fromhex("0300000d08e000000001 00c105".replace(" ", ""))
         )
+
+
+LD = "BAY1LD0"
+
+
+def _tree(data):
+    """Decode BER into [(tag, children or bytes)]; constructed tags recurse."""
+    nodes, offset = [], 0
+    while offset < len(data):
+        tag, value, offset = decode_tlv(data, offset)
+        nodes.append((tag, _tree(value) if tag & 0x20 else value))
+    return nodes
+
+
+def _confirmed(service_tag, *parts):
+    return encode_sequence(
+        0xA0, encode_integer(0x02, 7), encode_sequence(service_tag, *parts)
+    )
+
+
+def _variable(item, domain=LD):
+    name = encode_sequence(
+        0xA1, encode_visible_string(0x1A, domain), encode_visible_string(0x1A, item)
+    )
+    return encode_sequence(0x30, encode_sequence(0xA0, name))
+
+
+@pytest.fixture(scope="class")
+def ied_server(request):
+    server, handle = spawn_test_server(ICCPServer, "iec61850", "iccp")
+    request.cls.server = server
+    request.cls.handle = handle
+    yield
+    teardown_test_server(server, handle)
+
+
+@pytest.mark.usefixtures("ied_server")
+class TestIEC61850Model(unittest.TestCase):
+    def setUp(self):
+        self.sock = self._connect()
+        _associate(self.sock)
+        drain_log_queue(self.handle)
+
+    def tearDown(self):
+        self.sock.close()
+
+    def _connect(self):
+        address = ("127.0.0.1", self.server.server.server_port)
+        return socket.create_connection(address, timeout=3)
+
+    def _exchange(self, mms_pdu, sock=None):
+        """Send an MMS PDU, reassemble the DT TPDUs, return the decoded MMS reply."""
+        sock = sock or self.sock
+        sock.sendall(pack_dt_tpkt(wrap_session_data(wrap_presentation_user(mms_pdu))))
+        user = self._recv_segments(sock)
+        self.assertEqual(b"\x01\x00\x01\x00", user[:4])
+        ((tag, ((pdv, (context, (wrapper, (mms,)))),)),) = _tree(user[4:])
+        self.assertEqual((0x61, 0x30, (0x02, b"\x03")), (tag, pdv, context))
+        self.assertEqual(0xA0, wrapper)
+        return mms
+
+    def _recv_segments(self, sock, limit=1024):
+        user, last = b"", False
+        while not last:
+            packet = _recv_tpkt(sock)
+            self.assertLessEqual(len(packet) - 4, limit)
+            self.assertEqual(TPDU_DT, packet[5])
+            last = bool(packet[6] & 0x80)
+            user += packet[7:]
+        return user
+
+    def _service(self, mms):
+        """Return the service content of a confirmed response for invoke ID 7."""
+        tag, ((id_tag, invoke_id), (_, content)) = mms
+        self.assertEqual(
+            (TAG_CONFIRMED_RESPONSE, 0x02, b"\x07"), (tag, id_tag, invoke_id)
+        )
+        return content
+
+    def _names(self, object_class=0, scope=None, after=None):
+        parts = [
+            encode_sequence(0xA0, encode_integer(0x80, object_class)),
+            encode_sequence(0xA1, scope or encode_visible_string(0x81, LD)),
+        ]
+        if after is not None:
+            parts.append(encode_visible_string(0x82, after))
+        return self._exchange(_confirmed(0xA1, *parts))
+
+    def _name_list(self, **kwargs):
+        (list_tag, names), more = self._service(self._names(**kwargs))
+        self.assertEqual((0xA0, (0x81, b"\x00")), (list_tag, more))
+        return [value.decode() for _, value in names]
+
+    def _read(self, *items):
+        variables = b"".join(_variable(item) for item in items)
+        request = _confirmed(
+            0xA4, encode_sequence(0xA1, encode_sequence(0xA0, variables))
+        )
+        ((tag, results),) = self._service(self._exchange(request))
+        self.assertEqual(0xA1, tag)
+        return results
+
+    def _write(self, item, data):
+        request = _confirmed(
+            0xA5,
+            encode_sequence(0xA0, _variable(item)),
+            encode_sequence(0xA0, data),
+        )
+        return self._service(self._exchange(request))
+
+    def _request_event(self):
+        event = get_log_event(self.handle, timeout=2)
+        self.assertEqual("REQUEST", event["event_type"])
+        return event
+
+    def test_browse(self):
+        vmd = encode_null(0x80)
+        self.assertEqual([LD], self._name_list(object_class=9, scope=vmd))
+        self.assertEqual([], self._name_list(object_class=0, scope=vmd))
+        self.assertEqual([], self._name_list(object_class=2))
+
+        names = self._name_list()
+        self.assertEqual(sorted(names), names)
+        nodes = [name for name in names if "$" not in name]
+        self.assertEqual(["LLN0", "LPHD1", "MMXU1", "XCBR1"], nodes)
+        for name in names:
+            self.assertIn(name.rpartition("$")[0] or name, names)
+        self.assertIn("XCBR1$ST$Pos$stVal", names)
+        self.assertIn("MMXU1$MX$PhV$phsA$cVal$mag$f", names)
+        self.assertFalse([name for name in names if "$CO" in name])
+
+        self.assertEqual(names[10:], self._name_list(after=names[9]))
+
+    def test_browse_unknown_names(self):
+        # ServiceError: access class [7], object-non-existent (2)
+        error = (0xA2, [(0x80, b"\x07"), (0xA2, [(0xA0, [(0x87, b"\x02")])])])
+        nowhere = encode_visible_string(0x81, "NOWHERE")
+        self.assertEqual(error, self._names(scope=nowhere))
+        self.assertEqual(error, self._names(after="no such name"))
+
+    def test_read_attributes(self):
+        results = self._read(
+            "XCBR1$ST$Pos$stVal",
+            "XCBR1$ST$Pos$q",
+            "XCBR1$CF$Pos$ctlModel",
+            "LPHD1$DC$PhyNam$model",
+            "MMXU1$MX$Hz$mag$f",
+            "XCBR1$CO$Pos$Oper",
+        )
+        self.assertEqual(
+            [
+                (0x84, bytes.fromhex("0680")),
+                (0x84, bytes.fromhex("030000")),
+                (0x85, b"\x00"),
+                (0x8A, b"BC-1"),
+                (0x87, b"\x08" + struct.pack("!f", 50.01)),
+                (0x80, b"\x0a"),
+            ],
+            results,
+        )
+
+    def test_read_structures(self):
+        ((tag, position),) = self._read("XCBR1$ST$Pos")
+        self.assertEqual(0xA2, tag)
+        self.assertEqual([0x84, 0x84, 0x91], [member for member, _ in position])
+        seconds = int.from_bytes(position[2][1][:4], "big")
+        self.assertLess(abs(time.time() - seconds), 300)
+
+        ((tag, node),) = self._read("XCBR1")
+        self.assertEqual([0xA2] * 3, [member for member, _ in node])
+
+    def test_status_only_breaker_rejects_control(self):
+        operate = encode_sequence(0xA2, encode_boolean(0x83, False))
+        self.assertEqual([(0x80, b"\x0a")], self._write("XCBR1$CO$Pos$Oper", operate))
+        event = self._request_event()
+        self.assertEqual("mms_write", event["data"]["service"])
+        self.assertEqual(LD + "/XCBR1$CO$Pos$Oper", event["data"]["variables"])
+        self.assertEqual(operate.hex(), event["data"]["values"])
+
+        opened = bytes.fromhex("84020640")
+        self.assertEqual([(0x80, b"\x03")], self._write("XCBR1$ST$Pos$stVal", opened))
+        self.assertEqual(
+            [(0x84, bytes.fromhex("0680"))], self._read("XCBR1$ST$Pos$stVal")
+        )
+
+    def test_payload_bytes_are_not_mistaken_for_other_pdus(self):
+        # 0x8b 0x00 inside the data is also a complete conclude-RequestPDU.
+        data = encode_tag_length_value(0x89, b"\x8b\x00\xa8\x00")
+        self.assertEqual([(0x80, b"\x0a")], self._write("XCBR1$CO$Pos$Oper", data))
+
+    def test_unsupported_and_malformed_requests_are_rejected(self):
+        # GetVariableAccessAttributes: unrecognized-service
+        self.assertEqual(
+            (0xA4, [(0x80, b"\x07"), (0x81, b"\x01")]),
+            self._exchange(_confirmed(0xA6, encode_null(0x80))),
+        )
+        self.assertEqual("mms_service_6", self._request_event()["data"]["service"])
+        invalid = (0xA4, [(0x85, b"\x01")])
+        for pdu in (
+            _confirmed(0xA4, b"\xa1\x7f"),
+            _confirmed(0xA5, b""),
+            _confirmed(0xA1, b"\xa1\x05\x81"),
+            _confirmed(0xA1, encode_sequence(0xA0, b"\x80\x05" + b"\x01" * 5)),
+            encode_sequence(0xA0, encode_tag_length_value(0x02, b"\x01" * 9)),
+        ):
+            with self.subTest(pdu=pdu.hex()):
+                self.assertEqual(invalid, self._exchange(pdu))
+                self.assertIn("error", self._request_event())
+        self.assertEqual([(0x85, b"\x00")], self._read("XCBR1$CF$Pos$ctlModel"))
+
+    def test_oversized_read_is_refused(self):
+        self.assertEqual(
+            (0xA2, [(0x80, b"\x07"), (0xA2, [(0xA0, [(0x83, b"\x00")])])]),
+            self._exchange(
+                _confirmed(
+                    0xA4,
+                    encode_sequence(
+                        0xA1, encode_sequence(0xA0, _variable("XCBR1") * 500)
+                    ),
+                )
+            ),
+        )
+        self.assertLessEqual(len(self._request_event()["request"]), 4096)
+
+    def test_request_split_over_tcp_segments(self):
+        request = pack_dt_tpkt(
+            wrap_session_data(wrap_presentation_user(_build_identify(7)))
+        )
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for start in range(0, len(request), 3):
+            self.sock.sendall(request[start : start + 3])
+            time.sleep(0.01)
+        self.assertIn(b"BC-1", self._recv_segments(self.sock))
+
+    def test_association_with_ae_invocation_ids(self):
+        """An AARQ as sent by nmap's iec61850-mms: tags 0xa8 and 0xa9 precede the MMS PDU."""
+        initiate = encode_sequence(0xA8, encode_integer(0x80, 65000))
+        external = encode_sequence(
+            0x28,
+            encode_tag_length_value(0x06, b"\x51\x01"),
+            encode_integer(0x02, 3),
+            encode_sequence(0xA0, initiate),
+        )
+        context_name = encode_tag_length_value(0x06, bytes.fromhex("28ca220203"))
+        aarq = encode_sequence(
+            0x60,
+            encode_sequence(0xA1, context_name),
+            encode_sequence(0xA8, encode_integer(0x02, 0)),
+            encode_sequence(0xA9, encode_integer(0x02, 0)),
+            encode_sequence(0xBE, external),
+        )
+        pdv = encode_sequence(
+            0x30, encode_integer(0x02, 1), encode_sequence(0xA0, aarq)
+        )
+        presentation = encode_sequence(
+            0x31, encode_sequence(0xA2, encode_sequence(0x61, pdv))
+        )
+        params = bytes([0xC1, len(presentation)]) + presentation
+        with self._connect() as sock:
+            sock.sendall(CR_TPKT)
+            _recv_tpkt(sock)
+            sock.sendall(pack_dt_tpkt(bytes([0x0D, len(params)]) + params))
+            accept = self._recv_segments(sock)
+        self.assertEqual(0x0E, accept[0])
+        self.assertIn(context_name, accept)
+
+    def test_association_reply_follows_iso_8823(self):
+        with self._connect() as sock:
+            # CR proposing 128-byte TPDUs: confirmed, and honoured when sending
+            sock.sendall(bytes.fromhex("03000016 11e00000000100c1020000c2020001c00107"))
+            self.assertIn(bytes.fromhex("c00107"), _recv_tpkt(sock))
+            sock.sendall(MMS_INITIATE)
+            accept = self._recv_segments(sock, limit=128)
+        self.assertEqual(0x0E, accept[0])
+        # CPA-PPDU content, starting at its mode-selector
+        start = accept.index(bytes.fromhex("a003800101"))
+        mode, (normal_tag, normal) = _tree(accept[start:])
+        self.assertEqual((0xA0, [(0x80, b"\x01")]), mode)
+        self.assertEqual(0xA2, normal_tag)
+        fields = dict(normal)
+        accepted = (0x30, [(0x80, b"\x00"), (0x81, bytes.fromhex("5101"))])
+        self.assertEqual([accepted, accepted], fields[0xA5])
+        ((_, (_, (_, ((aare_tag, aare),)))),) = fields[0x61]
+        self.assertEqual(0x61, aare_tag)
+        self.assertEqual([(0x06, bytes.fromhex("28ca220101"))], dict(aare)[0xA1])
+        ((_, external),) = dict(aare)[0xBE]
+        ((initiate_tag, initiate),) = dict(external)[0xA0]
+        self.assertEqual(0xA9, initiate_tag)
+        # getNameList, identify, read, write and conclude, in an 85-bit string
+        services = dict(dict(initiate)[0xA4])[0x82]
+        self.assertEqual(bytes.fromhex("036c00000000000000000010"), services)

@@ -371,8 +371,15 @@ iccp = Schema(
             Optional("points"): [
                 {
                     "name": str,
-                    Optional("type"): Or("boolean", "integer", "float"),
-                    Optional("value"): Or(bool, int, float),
+                    Optional("type"): Or(
+                        "boolean",
+                        "integer",
+                        "float",
+                        "string",
+                        "bitstring",
+                        "timestamp",
+                    ),
+                    Optional("value"): Or(bool, int, float, str),
                 }
             ],
         }

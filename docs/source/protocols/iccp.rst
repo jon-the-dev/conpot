@@ -49,13 +49,39 @@ Template configuration
      - sample points
      - Named variables (``name``, ``type``, ``value``)
 
-Point ``type`` may be ``boolean``, ``integer``, or ``float``.
+Point ``type`` may be ``boolean``, ``integer``, ``float``, ``string``,
+``bitstring`` (a string of 0s and 1s) or ``timestamp`` (UTC seconds; the start time
+of the server when ``value`` is left out).
+
+A ``$`` in a point name builds a structure: ``XCBR1$ST$Pos$stVal`` also creates
+``XCBR1``, ``XCBR1$ST`` and ``XCBR1$ST$Pos``, which are listed and can be read.
+Members keep the order of the template.
+
+IEC 61850 template
+------------------
+
+The ``iec61850`` template uses the same server to show one IED::
+
+    uv run conpot --template iec61850 -f
+
+Its logical device ``BAY1LD0`` has ``LLN0``, ``LPHD1``, a circuit breaker ``XCBR1``
+and measurements ``MMXU1``. The identity strings and values are placeholders. Set
+the MMS Identify strings, the ``NamPlt`` and ``PhyNam`` attributes and the domain to
+match the device you want to show.
+
+The breaker is status-only (``ctlModel`` 0) and has no ``CO`` branch. Writing
+``XCBR1$CO$Pos$Oper`` is logged with its values and answered with the access error
+object-non-existent. Writing an attribute that exists gets object-access-denied.
+
+Events carry the protocol name ``iccp``; the ``template`` field tells the two apart.
 
 How to probe
 ------------
 
 Use a stdlib TCP client or any ISO-on-TCP MMS Identify probe against the listen
-port (for example ``nmap -p 102 --script iec61850-mms 127.0.0.1``). Association is
+port (for example ``nmap -p 102 --script iec61850-mms 127.0.0.1``; the script in
+nmap 7.95 fails after Identify against any server, because of a bug in its
+``iec61850mms`` library that is fixed in later sources). Association is
 COTP Connection Request → MMS Initiate → MMS Identify. Session events are
 logged as ``NEW_CONNECTION``, ``REQUEST``, and ``CONNECTION_LOST``.
 
@@ -67,9 +93,13 @@ Implemented:
 * ISO-on-TCP (TPKT + COTP CR/CC/DT)
 * MMS Initiate / Conclude
 * MMS Identify, GetNameList, Read for template domain points
+* MMS Write, always refused with an access error
+* Reject for unsupported services and malformed PDUs
 
 Deferred:
 
+* GetVariableAccessAttributes, data sets, reports, files and controls that operate
+  (IEC 61850), and requests split over several COTP TPDUs
 * Bilateral tables and access control
 * Data Set Transfer Sets / report-by-exception (Block 2)
 * Information messages and device control (Blocks 4/5)

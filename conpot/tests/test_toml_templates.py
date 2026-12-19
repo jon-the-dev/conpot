@@ -38,6 +38,7 @@ guardian_ast_dir = os.path.join(package_directory, "templates", "guardian_ast")
 kamstrup_382_dir = os.path.join(package_directory, "templates", "kamstrup_382")
 goose_dir = os.path.join(package_directory, "templates", "goose")
 iccp_dir = os.path.join(package_directory, "templates", "iccp")
+iec61850_dir = os.path.join(package_directory, "templates", "iec61850")
 opcua_dir = os.path.join(package_directory, "templates", "opcua")
 knxnetip_dir = os.path.join(package_directory, "templates", "knxnetip")
 hartip_dir = os.path.join(package_directory, "templates", "hartip")
@@ -84,6 +85,16 @@ def test_parse_and_validate_iccp_toml():
     assert protocol["iccp"]["enabled"] is True
     assert protocol["iccp"]["domain"] == "VCC"
     template = parse_toml_config(os.path.join(iccp_dir, "template.toml"))
+    validate_toml_template(template, base_schema)
+    assert template["core"]["template"]["protocols"] == ["iccp"]
+
+
+def test_parse_and_validate_iec61850_toml():
+    protocol = parse_toml_config(os.path.join(iec61850_dir, "iccp.toml"))
+    protocol_schemas.iccp.validate(protocol)
+    assert protocol["iccp"]["port"] == 102
+    assert protocol["iccp"]["domain"] == "BAY1LD0"
+    template = parse_toml_config(os.path.join(iec61850_dir, "template.toml"))
     validate_toml_template(template, base_schema)
     assert template["core"]["template"]["protocols"] == ["iccp"]
 
