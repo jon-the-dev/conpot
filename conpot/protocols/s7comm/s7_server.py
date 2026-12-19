@@ -24,7 +24,7 @@ from conpot.protocols.s7comm.cotp import COTP_ConnectionRequest
 from conpot.protocols.s7comm.cotp import COTP_ConnectionConfirm
 from conpot.protocols.s7comm.exceptions import ParseException
 from conpot.protocols.s7comm.s7 import S7
-from conpot.protocols.s7comm.s7_cpu import S7CPU
+from conpot.protocols.s7comm.s7_cpu import S7CPU, S7Connection
 from conpot.protocols.s7comm.s7_memory_map import S7MemoryMap
 import conpot.core as conpot_core
 from conpot.core.protocol_wrapper import conpot_protocol
@@ -61,7 +61,8 @@ class S7Server(object):
         self.memory_map = S7MemoryMap()
         # Called TSAPs that answer; empty accepts every TSAP.
         self.tsaps = template.get("tsaps", [])
-        self.cpu = S7CPU()
+        protection = template.get("protection", {})
+        self.cpu = S7CPU(protection.get("level", 1), protection.get("password", ""))
         self.server = None
         S7.ssl_lists = self.ssl_lists
         S7.ssl_versions = self.ssl_versions
@@ -169,7 +170,7 @@ class S7Server(object):
         ).assemble()
         return COTP_BASE_packet(0xD0, 0, confirm)
 
-    def _handle_s7(self, sock, frame, packet, address, session):
+    def _handle_s7(self, sock, frame, packet, connection, session):
         # raises ParseException without the S7 magic number (0x32)
         request = S7().parse(packet)
         logger.info(
@@ -184,7 +185,7 @@ class S7Server(object):
             request.result_info,
             session.id,
         )
-        reply, refusal = request.respond(self.cpu, address[0], session=session)
+        reply, refusal = request.respond(connection, session.source_ip, session=session)
         event = dict(request.decoded, request=_logged_hex(frame))
         if refusal is not None:
             logger.info("S7 request refused: %s. (%s)", refusal, session.id)
@@ -196,8 +197,9 @@ class S7Server(object):
             event["response"] = _logged_hex(response)
         session.log_event(**event)
 
-    def _serve(self, sock, address, session):
+    def _serve(self, sock, session):
         connected = False
+        connection = S7Connection(self.cpu)
         # COTP fragments of the current S7 packet, and their raw frames
         packet, raw = b"", b""
         while True:
@@ -223,7 +225,7 @@ class S7Server(object):
                     if not cotp_packet.opt_field & 0x80:
                         # More fragments follow
                         continue
-                    self._handle_s7(sock, raw, packet, address, session)
+                    self._handle_s7(sock, raw, packet, connection, session)
                 else:
                     raise ParseException(
                         "s7comm",
@@ -251,7 +253,7 @@ class S7Server(object):
         session.log_event(event_type="NEW_CONNECTION")
 
         try:
-            self._serve(sock, address, session)
+            self._serve(sock, session)
         except socket.timeout:
             logger.debug(
                 "Socket timeout, remote: {0}. ({1})".format(address[0], session.id)

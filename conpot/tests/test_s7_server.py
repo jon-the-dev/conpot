@@ -817,3 +817,91 @@ class TestS7Server(unittest.TestCase):
             self.assertEqual(len(memory_map.read(code, 0, 0, 2)), 2)
         memory_map.register("DB", 5, "s7_merkers")
         self.assertEqual(len(memory_map.read(0x85, 5, 0, 2)), 2)
+
+    # STEP 7 legitimizing at a CPU with protection level 3, password "toor"
+    # (github.com/gymgit/s7-pcaps, step7_s300_AuthPassword.pcapng frame 3)
+    SET_PASSWORD = bytes.fromhex("0001120411450100")
+    CLEAR_PASSWORD = bytes.fromhex("0001120411450200")
+    PASSWORD_TOOR = bytes.fromhex("ff090008213a1b1d6e681b1d")
+    PASSWORD_ROOT = bytes.fromhex("ff090008273a1d1b686e1d1b")
+
+    def _protect(self, level, password="toor"):
+        self.s7_instance.cpu.protection_level = level
+        self.s7_instance.cpu.password = password
+
+    def _read_db(self, sock):
+        item = s7comm_client.s7._var_item(0x84, 1, 0, 2)
+        return self._job(sock, b"\x04\x01" + item)[2]
+
+    def _write_db(self, sock):
+        item = s7comm_client.s7._var_item(0x84, 1, 0, 1)
+        return self._job(sock, b"\x05\x01" + item, b"\x00\x04\x00\x08\x01")[2]
+
+    def test_protection_level_is_reported(self):
+        sock = self._handshaked_socket()
+        for level, expected in ((1, (4, 1, 0, 1, 2)), (3, (4, 1, 3, 3, 2))):
+            self._protect(level)
+            for szl_id in (0x0132, 0x0232):
+                (record,) = self._read_szl(sock, szl_id, 4)
+                self.assertEqual(len(record), 40)
+                self.assertEqual(unpack("!5H", record[:10]), expected)
+        sock.close()
+
+    def test_protection_level_limits_access(self):
+        for level, read, write in ((1, 0, 0), (2, 0, 0xD241), (3, 0xD241, 0xD241)):
+            with self.subTest(level=level):
+                self._protect(level)
+                self.s7_instance.cpu.start()
+                sock = self._handshaked_socket()
+                self.assertEqual(self._read_db(sock), read)
+                self.assertEqual(self._write_db(sock), write)
+                self.assertEqual(self._job(sock, self.PLC_STOP)[2], write)
+                self.assertEqual(self.s7_instance.cpu.running, write != 0)
+                # Identification stays readable
+                self._read_szl(sock, 0x0011)
+                sock.close()
+
+    def _set_password(self, sock, data):
+        reply = self._userdata(sock, self.SET_PASSWORD, data)
+        self.assertEqual(reply[4], b"\x0a\x00\x00\x00")
+        return unpack("!H", reply[3][10:12])[0]
+
+    def test_password_unlocks_only_its_connection(self):
+        self._protect(3)
+        sock, other = self._handshaked_socket(), self._handshaked_socket()
+        drain_log_queue(self.handle)
+        self.assertEqual(self._set_password(sock, self.PASSWORD_ROOT), 0xD602)
+        self.assertEqual(self._read_db(sock), 0xD241)
+        self.assertEqual(self._set_password(sock, self.PASSWORD_TOOR), 0)
+        self.assertEqual((self._read_db(sock), self._write_db(sock)), (0, 0))
+        self.assertEqual(self._read_db(other), 0xD241)
+        reply = self._userdata(sock, self.CLEAR_PASSWORD)
+        self.assertEqual(reply[3][10:12], b"\x00\x00")
+        self.assertEqual(self._read_db(sock), 0xD241)
+        sock.close()
+        other.close()
+        attempts = [
+            (e["data"]["password"], e["data"]["success"])
+            for e in drain_log_queue(self.handle)
+            if e["event_type"] == "S7_PASSWORD"
+        ]
+        self.assertEqual(attempts, [("root", False), ("toor", True)])
+
+    def test_password_edge_cases(self):
+        sock = self._handshaked_socket()
+        # No password configured, and passwords of the wrong length
+        self.assertEqual(self._set_password(sock, self.PASSWORD_TOOR), 0xD605)
+        for data in ("ff090000", "ff09000421222324", "ff090008213a", "ff"):
+            self.assertEqual(self._set_password(sock, bytes.fromhex(data)), 0xD601)
+        self._assert_db_read_works(sock)
+        sock.close()
+
+    def test_protection_comes_from_the_template(self):
+        server = S7Server(
+            template={"protection": {"level": 2, "password": "toor"}},
+            template_directory="",
+            args=None,
+        )
+        self.assertEqual(
+            (server.cpu.protection_level, server.cpu.password), (2, "toor")
+        )

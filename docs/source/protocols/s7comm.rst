@@ -87,6 +87,26 @@ Check a running instance with::
 
     nmap -Pn -p 102 --script s7-info <host>
 
+Protection level and password
+-----------------------------
+
+An optional table in ``s7comm.toml`` protects the emulated CPU::
+
+    [s7comm.protection]
+    level = 3
+    password = "secret"
+
+Level 1 (the default) allows everything. Level 2 refuses writes, downloads, PI
+services and CPU stop, level 3 also refuses reads and uploads, all with error
+``0xD241`` until the connection sends the password. That variable access is
+refused like block access and CPU control is **unverified**. The password has at
+most 8 ASCII characters; use a made-up one.
+
+Every password a client sends is decoded and logged as ``S7_PASSWORD`` with
+``password`` and ``success``. A wrong one gets ``0xD602``, and ``0xD605`` if no
+password is configured (codes by their Siemens text, **unverified**). The level
+shows in SZL ``0x0132`` and ``0x0232``, index 4.
+
 Refused requests
 ----------------
 

@@ -1,4 +1,4 @@
-from schema import Optional, Or, Schema
+from schema import And, Optional, Or, Schema
 
 tftp = Schema(
     {
@@ -166,6 +166,10 @@ s7comm = Schema(
             "host": str,
             "port": int,
             Optional("tsaps"): [int],
+            Optional("protection"): {
+                "level": Or(1, 2, 3),
+                Optional("password"): And(str, lambda p: p.isascii() and len(p) <= 8),
+            },
             Optional("system_status_lists"): [
                 {
                     "id": str,

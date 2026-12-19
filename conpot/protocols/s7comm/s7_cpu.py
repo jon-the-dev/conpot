@@ -48,12 +48,17 @@ def _timestamp(moment):
 
 
 class S7CPU(object):
-    """Operating mode and diagnostic buffer of one emulated CPU.
+    """Operating mode, diagnostic buffer and protection of one emulated CPU.
+
+    Protection level 1 allows everything, 2 refuses writes and 3 refuses reads
+    and writes until the connection sends the password.
 
     Thread safe: every client connection has its own worker thread.
     """
 
-    def __init__(self):
+    def __init__(self, protection_level=1, password=""):
+        self.protection_level = protection_level
+        self.password = password
         self._lock = threading.Lock()
         self._events = deque(maxlen=DIAGNOSTIC_BUFFER_SIZE)
         self.running = False
@@ -93,3 +98,33 @@ class S7CPU(object):
         """Records of SZL 0x00A0, newest first."""
         with self._lock:
             return list(self._events)
+
+    def protection_record(self):
+        """Record of SZL 0x0132 and 0x0232, index 4.
+
+        Index, protection level set by the mode selector, by parameters, and
+        in effect, then mode selector position (2 = RUN-P) and startup switch.
+        The captured CPU fills the rest with checksums, here 0.
+        """
+        level = self.protection_level
+        parameter_level = level if level > 1 else 0
+        return pack("!7H2s24x", 4, 1, parameter_level, level, 2, 0, 0, b"VV")
+
+
+class S7Connection(object):
+    """State of one client connection to an S7CPU."""
+
+    def __init__(self, cpu):
+        self.cpu = cpu
+        self._unlocked = False
+
+    def may_access(self, required_level):
+        """True if functions refused from ``required_level`` on are allowed."""
+        return self._unlocked or self.cpu.protection_level < required_level
+
+    def unlock(self, password):
+        self._unlocked = password == self.cpu.password
+        return self._unlocked
+
+    def lock(self):
+        self._unlocked = False

@@ -54,6 +54,22 @@ ERROR_NOT_IMPLEMENTED = 0x8104
 ERROR_WRONG_FRAME = 0x8500
 ERROR_SZL_ID = 0xD401
 ERROR_SZL_INDEX = 0xD402
+ERROR_PROTECTED = 0xD241
+ERROR_PASSWORD_SYNTAX = 0xD601
+ERROR_WRONG_PASSWORD = 0xD602
+ERROR_NO_PASSWORD = 0xD605
+
+# Jobs refused from a protection level on: writes and CPU control from level 2,
+# reads from level 3. UNVERIFIED: whether a real CPU also protects variables
+# (0x04, 0x05), and not only blocks and CPU control.
+_PROTECTED_JOBS = {
+    0x05: 2,  # write variables
+    0x1A: 2,  # request download
+    0x28: 2,  # PI service
+    0x29: 2,  # PLC stop
+    0x04: 3,  # read variables
+    0x1D: 3,  # start upload
+}
 
 # Largest reply to a Read VAR request
 MAX_PDU_BYTES = 960
@@ -148,8 +164,19 @@ def _userdata_response_params(group, subfunction, sequence=0x01, error_code=0x00
     )
 
 
+# Data section of a userdata response without data
+_USERDATA_NO_DATA = b"\x0a\x00\x00\x00"
+
+
 def _szl_response_params():
     return _userdata_response_params(0x04, 0x01)
+
+
+def _decode_password(encoded):
+    """Undo the S7 password encoding: XOR 0x55 and the byte two places before."""
+    return bytes(
+        byte ^ 0x55 ^ (encoded[i - 2] if i > 1 else 0) for i, byte in enumerate(encoded)
+    )
 
 
 def _blank_padded(value, size):
@@ -244,7 +271,7 @@ class S7(object):
         self.parameters = parameters
         self.data = data
         self._session = None
-        self._cpu = None
+        self._connection = None
         # Decoded fields of the request, for the session log
         self.decoded = {}
 
@@ -279,14 +306,14 @@ class S7(object):
         else:
             return 10 + int(self.param_length) + int(self.data_length)
 
-    def respond(self, cpu, current_client=None, session=None):
-        """Answer this request on behalf of ``cpu``, an S7CPU.
+    def respond(self, connection, current_client=None, session=None):
+        """Answer this request of an S7Connection.
 
         :return: (reply packet, refusal). The reply is None for PDU types that
             are not requests; refusal is the S7RequestError or None.
         """
         self._session = session
-        self._cpu = cpu
+        self._connection = connection
         self.decoded = {"pdu_type": self.pdu_type}
         if self.pdu_type in (PDU_ACK, PDU_ACK_DATA):
             return None, S7RequestError(0, "reply without a pending request")
@@ -314,7 +341,7 @@ class S7(object):
             self.decoded.get("subfunction", 0),
             error_code=error.error_code,
         )
-        return S7(PDU_USERDATA, 0, self.request_id, 0, params, b"\x0a\x00\x00\x00")
+        return S7(PDU_USERDATA, 0, self.request_id, 0, params, _USERDATA_NO_DATA)
 
     def _handle_job(self, current_client):
         self.decoded["function"] = self.param
@@ -322,6 +349,9 @@ class S7(object):
             raise S7RequestError(ERROR_WRONG_FRAME, "job without a function code")
         if self.param == 0xF0:
             return self.parameters, b""
+        required_level = _PROTECTED_JOBS.get(self.param)
+        if required_level and not self._connection.may_access(required_level):
+            raise S7RequestError(ERROR_PROTECTED, "refused by the protection level")
         if self.param not in self.param_mapping:
             return self.request_not_implemented()
         if self.param == 0x29:
@@ -336,7 +366,36 @@ class S7(object):
         self.decoded.update(group=group, subfunction=subfunction)
         if (group, subfunction) == (0x04, 0x01):
             return self.request_diagnostics()
+        if (group, subfunction) == (0x05, 0x01):
+            return self.set_password()
+        if (group, subfunction) == (0x05, 0x02):
+            self._connection.lock()
+            return self._userdata_acknowledgement()
         return self.request_not_implemented()
+
+    def _userdata_acknowledgement(self):
+        params = _userdata_response_params(
+            self.decoded["group"], self.decoded["subfunction"]
+        )
+        return params, _USERDATA_NO_DATA
+
+    def set_password(self):
+        """Log the password of a legitimization request and check it."""
+        encoded = self.data[4:]
+        if self.data[2:4] != b"\x00\x08" or len(encoded) != 8:
+            raise S7RequestError(ERROR_PASSWORD_SYNTAX, "malformed password")
+        password = _decode_password(encoded).decode("latin-1").rstrip(" ")
+        has_password = bool(self._connection.cpu.password)
+        success = has_password and self._connection.unlock(password)
+        if self._session is not None:
+            self._session.log_event(
+                event_type="S7_PASSWORD", password=password, success=success
+            )
+        if not has_password:
+            raise S7RequestError(ERROR_NO_PASSWORD, "no password configured")
+        if not success:
+            raise S7RequestError(ERROR_WRONG_PASSWORD, "wrong password")
+        return self._userdata_acknowledgement()
 
     def request_not_implemented(self):
         raise S7RequestError(
@@ -586,7 +645,7 @@ class S7(object):
         logger.info("Stop signal received from %s", current_client)
         # Only the emulated CPU stops; a stop probe must not take the
         # honeypot down.
-        self._cpu.stop()
+        self._connection.cpu.stop()
         if self._session is not None:
             self._session.log_event(event_type="PLC_STOP")
         return b"\x29", b""
@@ -599,7 +658,7 @@ class S7(object):
             pi_argument=argument.decode("ascii", "replace"),
         )
         if service == _CPU_CONTROL_OBJECT:
-            self._cpu.start()
+            self._connection.cpu.start()
             if self._session is not None:
                 self._session.log_event(event_type="PLC_START")
             return b"\x28", b""
@@ -761,28 +820,42 @@ class S7(object):
         head = pack("!BBH", S7_ITEM_OK, 0x09, len(body))
         return "", _szl_response_params(), head + body
 
+    def _protection_response(self, szl_id, data_ssl_index):
+        if data_ssl_index != 4:
+            raise S7RequestError(ERROR_SZL_INDEX, "unknown SSL/SZL index")
+        record = self._connection.cpu.protection_record()
+        return self._szl_records_response(szl_id, data_ssl_index, [record])
+
+    # W#16#0132 - communication status; only the protection record
+    def request_ssl_306(self, data_ssl_index):
+        return self._protection_response(0x0132, data_ssl_index)
+
+    # W#16#0232 - CPU protection level
+    def request_ssl_562(self, data_ssl_index):
+        return self._protection_response(0x0232, data_ssl_index)
+
     # W#16#0424 - current operating mode
     def request_ssl_1060(self, data_ssl_index):
         return self._szl_records_response(
-            0x0424, data_ssl_index, [self._cpu.mode_record()]
+            0x0424, data_ssl_index, [self._connection.cpu.mode_record()]
         )
 
     # W#16#0019 - status of all LEDs
     def request_ssl_25(self, data_ssl_index):
         return self._szl_records_response(
-            0x0019, data_ssl_index, self._cpu.led_records()
+            0x0019, data_ssl_index, self._connection.cpu.led_records()
         )
 
     # W#16#0074 - status of all LEDs
     def request_ssl_116(self, data_ssl_index):
         return self._szl_records_response(
-            0x0074, data_ssl_index, self._cpu.led_records()
+            0x0074, data_ssl_index, self._connection.cpu.led_records()
         )
 
     # W#16#00A0 - diagnostic buffer
     def request_ssl_160(self, data_ssl_index):
         return self._szl_records_response(
-            0x00A0, data_ssl_index, self._cpu.diagnostic_records()
+            0x00A0, data_ssl_index, self._connection.cpu.diagnostic_records()
         )
 
     # W#16#011C
