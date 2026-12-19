@@ -26,3 +26,15 @@ value = 25
 [[dnp3.analog_inputs]]
 index = 1
 value = 100
+
+[[dnp3.binary_outputs]]
+index = 0
+value = false
+
+[[dnp3.binary_outputs]]
+index = 1
+value = true
+
+[[dnp3.analog_outputs]]
+index = 0
+value = 50

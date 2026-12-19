@@ -40,7 +40,7 @@ shipped templates; override them in your profile.
    * - ``guardian_ast``
      - 10001
      - ``guardian_ast``
-     - —
+     - :doc:`guardian_ast`
    * - ``hartip``
      - 5094
      - ``hartip``
@@ -105,6 +105,7 @@ CPU stop/restart probes are summarized in :doc:`../usage/stop_restart`.
    dnp3
    enip
    goose
+   guardian_ast
    hartip
    http
    iccp

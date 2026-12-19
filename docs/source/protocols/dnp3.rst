@@ -48,6 +48,12 @@ Template configuration
    * - ``binary_inputs`` / ``analog_inputs``
      - —
      - Static point table (``index`` + initial ``value``)
+   * - ``binary_outputs`` / ``analog_outputs``
+     - —
+     - Points a master can control (``index`` + initial ``value``)
+   * - ``device_info``
+     - —
+     - ``vendor_name`` and ``product_code``, served as device attributes
 
 If neither point list is present, the server seeds binary input ``0`` and
 analog input ``0`` so integrity polls still return data. Concurrent TCP
@@ -75,6 +81,15 @@ Shipped point table (``dnp3`` template)
    * - Analog input
      - 1
      - ``100``
+   * - Binary output
+     - 0
+     - ``false``
+   * - Binary output
+     - 1
+     - ``true``
+   * - Analog output
+     - 0
+     - ``50``
 
 Example excerpt::
 
@@ -95,6 +110,39 @@ Example excerpt::
     index = 0
     value = 25
 
+Control commands
+----------------
+
+``SELECT``, ``OPERATE``, ``DIRECT_OPERATE`` and ``DIRECT_OPERATE_NO_ACK`` work
+on the configured outputs, with control relay output blocks (g12v1) and analog
+output commands (g41v1 to g41v4).
+
+* Output values are kept in the databus as ``dnp3_binary_output_<index>`` and
+  ``dnp3_analog_output_<index>``. All clients see a change in the next poll
+  (g10v2 and g40). It lasts until Conpot restarts.
+* ``LATCH_ON`` and close pulses turn an output on. ``LATCH_OFF``, trip pulses
+  and plain pulses leave it off. A count of 0 succeeds and changes nothing.
+  Other control codes get status 4 (not supported), as do points that aren't
+  configured.
+* An analog value that isn't finite or doesn't fit a 32-bit float gets status
+  12 (out of range).
+* At most 16 commands in one request run. The rest get status 8.
+* Each client has its own selection. ``OPERATE`` must come from the same
+  connection, carry the next sequence number and repeat the selected objects
+  byte for byte within 10 seconds. Otherwise it gets status 2 (no select) or
+  1 (timeout). opendnp3 applies the same sequence, object and timeout checks.
+
+``COLD_RESTART`` and ``WARM_RESTART`` return a delay of 5000 and 1000 ms and
+set the device restart indication. The delays are plausible values, not taken
+from a device. Connections stay open and outputs keep their values.
+
+Device attributes
+-----------------
+
+Group 0 reads return ``product_code`` as variation 250 and ``vendor_name`` as
+variation 252. Variation 254 returns both and 255 lists them. Only attribute
+set 0 exists; other attributes get "object unknown".
+
 Session events
 --------------
 
@@ -103,6 +151,8 @@ Each TCP client gets an attack session. Typical ``event_type`` values:
 * ``NEW_CONNECTION`` / ``CONNECTION_LOST`` — connect and cleanup
 * ``LINK`` — reset link, link status, test link (request/response names in the event)
 * ``REQUEST`` / ``RESPONSE`` — application function (for example ``READ``) and object groups
+* ``COMMAND`` — decoded control commands: point, index, operation, trip/close
+  code, count, timing or analog value, and the returned status
 * ``MALFORMED`` — bytes that failed link-layer framing
 
 Idle sockets time out after ``timeout`` seconds so banner scans do not leave
@@ -116,7 +166,8 @@ Automated tests
     uv run pytest conpot/tests/test_dnp3_server.py -q
 
 The suite covers connection logging, an integrity poll against the template
-points, concurrent clients on the same outstation, and peer RST cleanup.
+points, control commands, restarts, device attributes, concurrent clients on the
+same outstation, and peer RST cleanup.
 
 Manual test: integrity poll
 ---------------------------

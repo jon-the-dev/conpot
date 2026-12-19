@@ -2,6 +2,7 @@
 enabled = true
 host = "0.0.0.0"
 port = 10001
+time_format = "%m/%d/%Y %H:%M"
 
 [guardian_ast.device_info]
 vendor_name = "Guardian"
