@@ -31,6 +31,6 @@ addr = "22/1/2"
 [[enip.tags]]
 name = "FLOAT"
 type = "REAL"
-size = 4
+size = 1
 value = "0.1"
 addr = "22/1/3"

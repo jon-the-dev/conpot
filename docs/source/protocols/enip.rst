@@ -28,8 +28,9 @@ Tags and connections
 
 Clients reach a template tag through its CIP address (``addr``) or, as on a Logix
 controller, through its ``name``. Both use the same stored value, which lasts until
-Conpot restarts. ``size`` is the number of elements, or the capacity of a string.
-A write never changes the size of a tag.
+Conpot restarts. ``size`` is the number of elements, not bytes, so a single value
+has ``size = 1`` whatever its type, and a larger number makes an array. For a string
+it is the capacity in characters. A write never changes the size of a tag.
 
 Supported on top of Get/Set Attribute:
 

@@ -28,9 +28,17 @@ CM_PATH = bytes.fromhex("20062401")
 SINT, DINT, REAL, SSTRING = 0xC2, 0xC4, 0xCA, 0xDA
 
 
+class ArrayTagServer(EnipServer):
+    """Adds an array, which the shipped templates don't have."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.config.dtags.append(self.config.Tag("ARRAY", "REAL", 4, "0.1", "22/1/9"))
+
+
 @pytest.fixture
 def server():
-    server, handle = spawn_test_server(EnipServer, "default", "enip")
+    server, handle = spawn_test_server(ArrayTagServer, "default", "enip")
     drain_log_queue(handle)
     yield server, handle
     teardown_test_server(server, handle)
@@ -202,18 +210,18 @@ def test_tag_names_ignore_case_and_unknown_tags_fail(client):
 
 def test_array_elements(client):
     value = struct.pack("<f", 2.5)
-    assert unconnected(client, write_tag(symbol("FLOAT", 1), REAL, value))[1] == 0
-    _, _, _, data = unconnected(client, read_tag(symbol("FLOAT"), 4))
+    assert unconnected(client, write_tag(symbol("ARRAY", 1), REAL, value))[1] == 0
+    _, _, _, data = unconnected(client, read_tag(symbol("ARRAY"), 4))
     assert struct.unpack("<4f", data[2:]) == pytest.approx((0.1, 2.5, 0.1, 0.1))
     too_far = (0xFF, (0x2105,))
-    assert unconnected(client, read_tag(symbol("FLOAT", 4)))[1:3] == too_far
-    assert unconnected(client, read_tag(symbol("FLOAT", 0xFFFFFFFF)))[1:3] == too_far
-    write = write_tag(symbol("FLOAT", 3), REAL, value * 2, 2)
+    assert unconnected(client, read_tag(symbol("ARRAY", 4)))[1:3] == too_far
+    assert unconnected(client, read_tag(symbol("ARRAY", 0xFFFFFFFF)))[1:3] == too_far
+    write = write_tag(symbol("ARRAY", 3), REAL, value * 2, 2)
     assert unconnected(client, write)[1:3] == too_far
 
 
 def test_fragmented_read_and_write(client):
-    path = symbol("FLOAT")
+    path = symbol("ARRAY")
     data = struct.pack("<HHI", REAL, 4, 4) + struct.pack("<f", 9.0)
     assert unconnected(client, mr_codec.encode_request(0x53, path, data))[1] == 0
     read = mr_codec.encode_request(0x52, path, struct.pack("<HI", 4, 4))
@@ -225,21 +233,21 @@ def test_fragmented_read_and_write(client):
 def test_fragmented_write_cannot_grow_a_tag(server, client):
     for offset in (13, 16, 17, 0xFFFFFFFF):
         data = struct.pack("<HHI", REAL, 4, offset) + b"A" * 400
-        mr = mr_codec.encode_request(0x53, symbol("FLOAT"), data)
+        mr = mr_codec.encode_request(0x53, symbol("ARRAY"), data)
         assert unconnected(client, mr)[1:3] == (0xFF, (0x2105,))
-    assert len(client.get_attribute_single(22, 1, 3)) == 16
+    assert len(client.get_attribute_single(22, 1, 9)) == 16
 
 
 def test_long_read_is_split(server, client):
     dispatcher = server[0].protocol.router.dispatcher
-    big = dispatcher.get_class(22).get_instance(1).get_attribute(3)
+    big = dispatcher.get_class(22).get_instance(1).get_attribute(9)
     big._data = bytearray(range(250)) * 4
-    _, status, _, data = unconnected(client, read_tag(symbol("FLOAT"), 250))
+    _, status, _, data = unconnected(client, read_tag(symbol("ARRAY"), 250))
     assert status == 0x06
     value = data[2:]
     while status == 0x06:
         request = struct.pack("<HI", 250, len(value))
-        mr = mr_codec.encode_request(0x52, symbol("FLOAT"), request)
+        mr = mr_codec.encode_request(0x52, symbol("ARRAY"), request)
         _, status, _, data = unconnected(client, mr)
         value += data[2:]
     assert (status, value) == (0, bytes(range(250)) * 4)
@@ -311,13 +319,36 @@ def test_tag_list(client):
         (symbol_type,) = struct.unpack_from("<H", data, 6 + length)
         names.append((instance, name, symbol_type))
         data = data[8 + length :]
-    assert [n[1] for n in names][:3] == ["SCADA", "TEXT", "FLOAT"]
+    assert [n[1] for n in names] == ["SCADA", "TEXT", "FLOAT", "ARRAY"]
     assert names[0][2] == SINT
-    assert names[2][2] == REAL | 1 << 13
+    assert names[3][2] == REAL | 1 << 13
 
     path = b"\x20\x6b\x25\0" + struct.pack("<H", names[0][0])
     assert unconnected(client, read_tag(path))[3] == b"\xc2\0\x64"
     assert unconnected(client, read_tag(b"\x20\x6b\x24\xfe"))[1] == 0x05
+
+
+@pytest.mark.parametrize(
+    "template, name, data_type, value",
+    [
+        ("default", "FLOAT", REAL, struct.pack("<f", 0.1)),
+        ("enip", "FLOAT", REAL, struct.pack("<f", 0.1)),
+        ("enip", "RUN_HOURS", DINT, struct.pack("<i", 1248)),
+    ],
+)
+def test_template_numbers_are_scalars(template, name, data_type, value):
+    server, handle = spawn_test_server(EnipServer, template, "enip")
+    try:
+        with EnipClient("127.0.0.1", server.port) as client:
+            client.register_session()
+            listed = list_tags(client, 0, (1, 2, 8))[3]
+            assert unconnected(client, read_tag(symbol(name)))[3][2:] == value
+            assert unconnected(client, read_tag(symbol(name), 2))[1] == 0xFF
+    finally:
+        teardown_test_server(server, handle)
+    # name, then the symbol type without array bits and three zero dimensions
+    record = name.encode() + struct.pack("<HIII", data_type, 0, 0, 0)
+    assert record in listed
 
 
 def test_long_tag_list_is_split(server, client):
