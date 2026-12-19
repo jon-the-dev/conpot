@@ -22,7 +22,12 @@ import conpot
 import os
 import requests
 from conpot.protocols.http import web_server
-from conpot.utils.server_tasks import spawn_test_server, teardown_test_server
+from conpot.utils.server_tasks import (
+    drain_log_queue,
+    get_log_event,
+    spawn_test_server,
+    teardown_test_server,
+)
 import conpot.core as conpot_core
 
 
@@ -217,3 +222,94 @@ class TestHTTPServer(unittest.TestCase):
             data=payload,
         )
         self.assertEqual(ret.status_code, 501)
+
+    def _raw(self, payload, timeout=5):
+        """Send raw bytes and return everything up to the server's close."""
+        with socket.create_connection(
+            ("127.0.0.1", self.http_server.server_port), timeout=timeout
+        ) as s:
+            s.sendall(payload)
+            data = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    return data
+                data += chunk
+
+    # Requests that aiohttp answers itself, before or instead of our handler.
+    BUILTIN_ERRORS = {
+        "malformed request line": (b"\x16\x03\x01garbage\r\n\r\n", 400),
+        "bad version": (b"GET / HTTP/banana\r\n\r\n", 400),
+        "bad header": (b"GET / HTTP/1.1\r\nno colon here\r\n\r\n", 400),
+        "long request line": (b"GET /" + b"a" * 9000 + b" HTTP/1.1\r\n\r\n", 400),
+        "unknown expectation": (
+            b"GET /index.html HTTP/1.1\r\nHost: a\r\nExpect: x\r\n"
+            b"Connection: close\r\n\r\n",
+            417,
+        ),
+        "unknown method": (
+            b"PROPFIND / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            501,
+        ),
+        "asterisk path": (
+            b"OPTIONS * HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n",
+            404,
+        ),
+        "connect": (
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: a\r\n"
+            b"Connection: close\r\n\r\n",
+            501,
+        ),
+        "oversized body": (
+            b"POST /index.html HTTP/1.1\r\nHost: a\r\nConnection: close\r\n"
+            b"Content-Length: 1100000\r\n\r\n" + b"a" * 1100000,
+            413,
+        ),
+    }
+
+    def test_builtin_errors_come_from_the_template(self):
+        """
+        Objective: No reply names aiohttp, Python, or carries aiohttp's error text
+        """
+        httpd = self.http_server.cmd_responder.httpd
+        httpd.global_headers.append(("Server", "ExampleWeb/1.0"))
+        for name, (payload, status) in self.BUILTIN_ERRORS.items():
+            with self.subTest(name):
+                data = self._raw(payload)
+                head, _, body = data.partition(b"\r\n\r\n")
+                self.assertTrue(head.startswith(b"HTTP/1.1 %d " % status), data[:200])
+                self.assertEqual(1, head.count(b"\r\nServer: ExampleWeb/1.0"))
+                self.assertNotIn(b"aiohttp", data)
+                self.assertNotIn(b"Python", data)
+                if status in (400, 404, 501):
+                    self.assertIn(b"CP 443-1 EX40", body)
+                else:
+                    self.assertEqual(b"", body)
+
+    def test_unhandled_exception_is_an_empty_500(self):
+        httpd = self.http_server.cmd_responder.httpd
+
+        async def broken(*args):
+            raise RuntimeError("secret detail")
+
+        httpd.load_entity = broken
+        data = self._raw(b"GET /index.html HTTP/1.1\r\nHost: a\r\n\r\n")
+        self.assertTrue(data.startswith(b"HTTP/1.1 500 "), data[:200])
+        self.assertNotIn(b"Server:", data)
+        self.assertTrue(data.endswith(b"\r\n\r\n"), data)
+
+    def test_no_server_header_unless_configured(self):
+        data = self._raw(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        self.assertNotIn(b"Server:", data)
+        self.http_server.cmd_responder.httpd.global_headers.append(
+            ("Server", "ExampleWeb/1.0")
+        )
+        data = self._raw(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+        self.assertIn(b"\r\nServer: ExampleWeb/1.0\r\n", data)
+
+    def test_malformed_request_is_logged_raw_and_capped(self):
+        drain_log_queue(self.http_worker)
+        self._raw(b"\x16\x03\x01" + b"a" * 5000 + b"\r\n\r\n")
+        event = get_log_event(self.http_worker)
+        self.assertIn((b"a" * 100 + b"\r\n\r\n").hex(), str(event))
+        self.assertLess(len(str(event)), 4000)
