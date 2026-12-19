@@ -28,9 +28,10 @@ from ethernetip.cip.encapsulation import (
     EncapsulationStatus,
 )
 from ethernetip.cip.identity_info import IdentityInfo
-from ethernetip.cip import mr_codec
 from ethernetip.cip import standard_services as std
 from ethernetip.cip.path import CipPath
+from ethernetip.cip.service import CipServiceResponse
+from ethernetip.cip.status import PATH_SEGMENT_ERROR, CipStatus
 from ethernetip.device.identity_object import create_identity_class
 from ethernetip.protocol.messages import (
     EncapsulationMessage,
@@ -44,6 +45,8 @@ from ethernetip.protocol.messages import (
     UnregisterSessionMessage,
 )
 from ethernetip.protocol.session_manager import SessionManager
+
+from conpot.protocols.enip.enip_decode import split_request
 
 logger = logging.getLogger(__name__)
 
@@ -172,8 +175,35 @@ class EnipProtocol:
         self.sessions = SessionManager()
         self._manager = EncapsulationMessageManager()
 
-    def try_parse(self, data: bytes, remote_addr: tuple[str, int]):
-        return self._manager.try_parse(data, remote_addr)
+    def try_parse(self, data: bytes | bytearray, remote_addr: tuple[str, int]):
+        """Parse one frame. Returns ``(None, 0)`` until a whole frame has arrived.
+
+        A complete but malformed frame, or one with an unknown command, comes back
+        as a plain EncapsulationMessage, which is answered with an error status.
+        """
+        if len(data) < HEADER_SIZE:
+            return None, 0
+        command, length, session_handle, _, context = struct.unpack_from("<HHIIQ", data)
+        total = HEADER_SIZE + length
+        if len(data) < total:
+            return None, 0
+        frame = bytearray(data[:total])
+        # The status of a request carries no information; the library only accepts
+        # values it knows.
+        frame[8:12] = bytes(4)
+        try:
+            msg, _ = self._manager.try_parse(bytes(frame), remote_addr)
+        except ValueError, struct.error:
+            msg = None
+        if msg is None:
+            header = EncapsulationHeader(
+                command=command,
+                length=length,
+                session_handle=session_handle,
+                sender_context=context,
+            )
+            msg = EncapsulationMessage(header, bytes(frame[HEADER_SIZE:]), remote_addr)
+        return msg, total
 
     def dispatch_message(
         self, msg, session_handle: int, local_addr: str
@@ -225,12 +255,17 @@ class EnipProtocol:
                     session_handle,
                     False,
                 )
+            known = msg.header.command in EncapsulationCommand
             return (
                 _build_error_response(
                     msg.header.command,
                     msg.header.session_handle,
                     msg.header.sender_context,
-                    EncapsulationStatus.INVALID_COMMAND,
+                    (
+                        EncapsulationStatus.INCORRECT_DATA
+                        if known
+                        else EncapsulationStatus.INVALID_COMMAND
+                    ),
                 ),
                 session_handle,
                 False,
@@ -302,6 +337,22 @@ class EnipProtocol:
         )
         return reply.to_bytes()
 
+    def _dispatch_cip(self, mr: bytes) -> bytes | None:
+        """Run one CIP request. Returns None if it is shorter than its declared path."""
+        parts = split_request(mr)
+        if parts is None:
+            return None
+        service_code, path, _, data = parts
+        if path is None:
+            response = CipServiceResponse.error(
+                service_code, CipStatus.error(PATH_SEGMENT_ERROR)
+            )
+        else:
+            response = self.dispatcher.dispatch(service_code, path, data)
+        mr_buf = bytearray(4096)
+        mr_len = response.encode(mr_buf)
+        return bytes(mr_buf[:mr_len])
+
     def _handle_send_rr_data(
         self, msg: SendRRDataMessage, session_handle: int
     ) -> bytes:
@@ -313,8 +364,8 @@ class EnipProtocol:
                 EncapsulationStatus.INVALID_SESSION_HANDLE,
             )
 
-        result = mr_codec.try_parse_request(msg.cip_data)
-        if result is None:
+        mr_reply = self._dispatch_cip(msg.cip_data)
+        if mr_reply is None:
             return _build_error_response(
                 EncapsulationCommand.SEND_RR_DATA,
                 msg.session_handle,
@@ -322,14 +373,10 @@ class EnipProtocol:
                 EncapsulationStatus.INCORRECT_DATA,
             )
 
-        service_code, path, data = result
-        cip_response = self.dispatcher.dispatch(service_code, path, data)
-        mr_buf = bytearray(4096)
-        mr_len = cip_response.encode(mr_buf)
         reply_cpf = encode_cpf(
             [
                 CpfItem(CpfItemType.NULL_ADDRESS, b""),
-                CpfItem(CpfItemType.UNCONNECTED_DATA, bytes(mr_buf[:mr_len])),
+                CpfItem(CpfItemType.UNCONNECTED_DATA, mr_reply),
             ]
         )
         response_payload = bytearray(6 + len(reply_cpf))
@@ -359,24 +406,20 @@ class EnipProtocol:
                 EncapsulationStatus.INCORRECT_DATA,
             )
         (seq_count,) = struct.unpack_from("<H", msg.cip_data, 0)
-        result = mr_codec.try_parse_request(msg.cip_data[2:])
-        if result is None:
+        mr_reply = self._dispatch_cip(msg.cip_data[2:])
+        if mr_reply is None:
             return _build_error_response(
                 EncapsulationCommand.SEND_UNIT_DATA,
                 msg.session_handle,
                 msg.sender_context,
                 EncapsulationStatus.INCORRECT_DATA,
             )
-        service_code, path, data = result
-        cip_response = self.dispatcher.dispatch(service_code, path, data)
-        mr_buf = bytearray(4096)
-        mr_len = cip_response.encode(mr_buf)
         reply = SendUnitDataMessage(
             session_handle=session_handle,
             status=EncapsulationStatus.SUCCESS,
             sender_context=msg.sender_context,
             connection_id=msg.connection_id,
-            cip_data=struct.pack("<H", seq_count) + bytes(mr_buf[:mr_len]),
+            cip_data=struct.pack("<H", seq_count) + mr_reply,
         )
         return reply.to_bytes()
 

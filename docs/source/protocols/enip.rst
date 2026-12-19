@@ -28,11 +28,30 @@ Automated tests
 
 ::
 
-    uv run pytest conpot/tests/test_enip_server.py -q
+    uv run pytest conpot/tests/test_enip_server.py conpot/tests/test_enip_logging.py -q
 
 The suite covers List Services / Identity / Interfaces (TCP and UDP),
 Get/Set Attribute Single on tag ``22/1/1``, NOP keepalive, and a
 malformed TCP frame.
+
+Logged events
+-------------
+
+Each TCP connection (or UDP datagram) starts with ``NEW_CONNECTION`` and ends
+with one ``CONNECTION_CLOSED``. Every encapsulation message in between is one
+``REQUEST`` event:
+
+* ``request``: ``command``, ``session_handle``, ``length`` and the ``raw`` frame
+  as hex. SendRRData and SendUnitData add ``cip`` with the ``service`` code, the
+  parsed path (``tag``, ``class``, ``instance``, ``attribute``, ``element``), the
+  ``raw_path`` and the request ``data``. Tag writes also have ``data_type``,
+  ``elements`` and ``value``.
+* ``response``: ``encapsulation_status``, the ``raw`` reply and, for CIP
+  requests, ``cip`` with ``status``, ``extended_status`` and ``data``. Messages
+  that get no reply have no ``response``.
+
+Hex fields hold at most the first 1024 bytes. A NOP adds an ``ENIP_NOP`` event.
+Bytes that never formed a complete frame are logged with an ``error``.
 
 Manual test: in-tree client
 ---------------------------
