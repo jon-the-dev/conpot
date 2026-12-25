@@ -88,6 +88,33 @@ def drop_privileges(uid_name=None, gid_name=None):
     )
 
 
+def vfs_urls(config, data_dir=None):
+    """The file system URLs to serve; None selects the built-in default.
+
+    Args:
+        config: The Conpot configuration.
+        data_dir: Where to keep uploads when the configuration sets no paths.
+            The built-in default is inside the installed package, which the
+            user running Conpot may not be able to write to.
+
+    Returns:
+        (fs_url, data_fs_url)
+    """
+    fs_url = config.get("virtual_file_system", "fs_url")
+    data_fs_url = config.get("virtual_file_system", "data_fs_url")
+    if fs_url == "default" or data_fs_url == "default":
+        logger.warning("No file system configured, using default paths.")
+        if data_dir:
+            os.makedirs(data_dir, exist_ok=True)
+        return None, data_dir
+    logger.info(
+        "Serving {} as file system. File uploads will be kept at : {}".format(
+            fs_url, data_fs_url
+        )
+    )
+    return fs_url, data_fs_url
+
+
 async def _async_main(args, config, root_template_directory, template, template_base):
     loop = asyncio.get_running_loop()
     session_manager = conpot_core.get_sessionManager()
@@ -95,8 +122,6 @@ async def _async_main(args, config, root_template_directory, template, template_
 
     conpot_core.get_databus().initialize(template)
 
-    fs_url = config.get("virtual_file_system", "fs_url")
-    data_fs_url = config.get("virtual_file_system", "data_fs_url")
     if os.path.isdir(args.temp_dir):
         temp_dir = args.temp_dir
     else:
@@ -104,15 +129,7 @@ async def _async_main(args, config, root_template_directory, template, template_
         logger.info("Temp directory not specified, will create at: {}".format(temp_dir))
         if not os.path.exists(temp_dir):
             os.mkdir(temp_dir)
-    if fs_url == "default" or data_fs_url == "default":
-        logger.warning("No file system configured, using default paths.")
-        fs_url, data_fs_url = None, None
-    else:
-        logger.info(
-            "Serving {} as file system. File uploads will be kept at : {}".format(
-                fs_url, data_fs_url
-            )
-        )
+    fs_url, data_fs_url = vfs_urls(config, args.data_dir)
     conpot_core.initialize_vfs(fs_url, data_fs_url, temp_dir)
 
     public_ip = None
@@ -211,6 +228,11 @@ def main():
         "--temp_dir",
         help="Directory where all conpot vfs related files would be kept.",
         default="ConpotTempFS",
+    )
+    parser.add_argument(
+        "--data_dir",
+        help="Directory for uploaded files when the configuration sets no file "
+        "system paths. Created if missing.",
     )
     parser.add_argument(
         "-v",

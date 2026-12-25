@@ -25,6 +25,27 @@ The ``Dockerfile`` installs dependencies with `uv <https://docs.astral.sh/uv/>`_
 
 Navigate to ``http://MY_IP_ADDRESS`` to confirm the setup.
 
+Writable paths
+^^^^^^^^^^^^^^
+
+The image runs as the unprivileged user ``conpot`` and writes to three places:
+
+* ``/var/lib/conpot``: uploaded files, in ``data/``. Keep it in a volume.
+* ``/var/log/conpot``: the log file of the default command. Keep it in a volume.
+* ``/tmp``: the temporary file system, rebuilt at every start.
+
+With those, the root file system can be read-only::
+
+   docker run --read-only --tmpfs /tmp \
+     -v conpot-data:/var/lib/conpot -v conpot-logs:/var/log/conpot \
+     -p 102:10201 -p 502:5020 conpot:latest
+
+A new named or anonymous volume takes its ownership from the image. A tmpfs or
+a host directory does not, so make it writable for the ``conpot`` user.
+
+``make test-docker`` builds the image, boots it both ways with the default
+template and checks that S7 and Modbus answer.
+
 Build from source and run with docker-compose
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
