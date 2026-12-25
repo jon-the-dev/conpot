@@ -567,7 +567,7 @@ class TestFTPServer(unittest.TestCase):
 
     def test_rein(self):
         self.client_init()
-        self.assertEqual(self.client.sendcmd("rein"), "230 Ready for new user.")
+        self.assertEqual(self.client.sendcmd("rein"), "220 Service ready for new user.")
         self.assertRaisesRegex(
             ftplib.error_perm,
             "503 Login with USER first.",
