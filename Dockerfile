@@ -31,12 +31,9 @@ RUN apt-get update && apt-get install -y \
 # Create non-root user
 RUN adduser --disabled-password --gecos "" conpot
 
-# Create required directories and set permissions
-RUN mkdir -p /var/log/conpot \
-    && mkdir -p /usr/local/lib/python3.14/site-packages/conpot/tests/data/data_temp_fs/ftp \
-    && mkdir -p /usr/local/lib/python3.14/site-packages/conpot/tests/data/data_temp_fs/tftp \
-    && chown -R conpot:conpot /var/log/conpot \
-    && chown -R conpot:conpot /usr/local/lib/python3.14/site-packages/conpot/tests/data
+# Logs and uploads. Apart from /tmp these are the only paths Conpot writes to.
+RUN mkdir -p /var/log/conpot /var/lib/conpot \
+    && chown conpot:conpot /var/log/conpot /var/lib/conpot
 
 # Set working directory and copy dependencies from build stage
 WORKDIR /home/conpot
@@ -52,5 +49,6 @@ ENV PATH=$PATH:/home/conpot/.local/bin
 ENV USER=conpot
 
 # Set the default command
-ENTRYPOINT ["python", "-m", "conpot"]
+# Uploads stay out of the installed package; this also applies to a custom CMD.
+ENTRYPOINT ["python", "-m", "conpot", "--data_dir", "/var/lib/conpot/data"]
 CMD ["--template", "default", "--logfile", "/var/log/conpot/conpot.log", "-f", "--temp_dir", "/tmp"]
