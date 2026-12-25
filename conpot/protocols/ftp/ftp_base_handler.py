@@ -116,7 +116,6 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
 
     config = None  # Config of FTP server. FTPConfig class instance.
     host, port = None, None  # FTP Sever's host and port.
-    _local_ip = "127.0.0.1"  # IP to bind the _data_listener_sock with.
     _ac_in_buffer_size = 4096  # incoming data buffer size (defaults 4096)
     _ac_out_buffer_size = 4096  # outgoing data buffer size (defaults 4096)
     _data_sock_timeout = 5  # seconds; bounds connect/recv/send on the data channel
@@ -124,14 +123,14 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
         b"552 Requested file action aborted. Exceeded storage allocation."
     )
 
+    _NO_DATA_CONNECTION = b"425 Use PORT or PASV first."
+
     def __init__(self, request, client_address, server):
         # ------------------------ Environment -------------------------
         self.client_sock = request._sock
         # only commands that are enabled should work! This is configured in the FTPConfig class.
-        if not self._local_ip:
-            self._local_ip = self.client_sock.getsockname()[
-                0
-            ]  # for masquerading.. Local IP would work just fine.
+        # The address the client reached; passive data listeners bind to it.
+        self._local_ip = self.client_sock.getsockname()[0]
         # Username of the current user
         self.username = None
         self._uid = None  # UID of the current username
@@ -277,8 +276,7 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                     "Client disconnected".format(self.client_address),
                 )
                 if self._data_listener_sock:
-                    if self._data_listener_sock.fileno() != -1:
-                        self._data_sock.close()
+                    self._data_listener_sock.close()
                 # Flush any pending command replies (e.g. 221 Bye) before close.
                 while not self._command_channel_output_q.empty():
                     try:
@@ -442,8 +440,8 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
         :param recv_limit: Max bytes a 'recv' transfer may receive before it is aborted.
         :return: True if the data channel was started, else False (a reply was sent).
         """
-        if not (self.cli_ip and self.cli_port and self._data_sock):
-            self.respond(b"425 Use PORT or PASV first.")
+        if not self._has_data_connection():
+            self.respond(self._NO_DATA_CONNECTION)
             logger.info(
                 "Can't initiate {} mode since either of IP or Port supplied by the "
                 "client are None".format(self.active_passive_mode)
@@ -472,6 +470,21 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
         self._data_channel_aborted = False
         self._data_channel = True
         return True
+
+    def _has_data_connection(self):
+        """Whether PORT or PASV left a connection that has not been used."""
+        return bool(
+            self.cli_ip
+            and self.cli_port
+            and self._data_sock
+            and self._data_sock.fileno() != -1
+        )
+
+    def _drop_data_connection(self):
+        if self._data_sock:
+            self._data_sock.close()
+        self._data_sock = None
+        self.cli_ip = self.cli_port = None
 
     def _wait_for_event(self, event):
         """
@@ -539,7 +552,7 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                                 self.client_address,
                             )
                             self.metrics.last_active = time.time()
-                            self._data_sock.send(data["data"])
+                            self._data_sock.sendall(data["data"])
                             self.metrics.data_channel_bytes_send += len(data["data"])
                         elif data["type"] == "file":
                             file_name = data["file"]
@@ -566,12 +579,15 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                             logger.debug(
                                 "No more data to read. Either transfer finished or error occurred."
                             )
+                            # Close before the reply, so the next command
+                            # finds this transfer finished.
+                            self._data_channel = False
+                            self._data_sock.close()
+                            self.respond(data.get("done", b"226 Transfer complete."))
                             self._data_channel_send.set()
-                            self.respond(b"226 Transfer complete.")
                 elif not self._data_channel_recv.is_set():
                     # must be a receiving event. Get data from socket and add it to input_q
                     # Receive data, log it and add it to the data channel input queue.
-                    self.respond(b"125 Transfer starting.")
                     while True:
                         data = self._data_sock.recv(self._ac_in_buffer_size)
                         if not data:
@@ -618,25 +634,31 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                 msg = "Stopping FTP data channel {}:{}. Reason: {}".format(
                     self.cli_ip, self.cli_port, reason
                 )
+                sending = not self._data_channel_send.is_set()
                 self.stop_data_channel(abort=True, purge=True, reason=msg)
+                if sending:
+                    self.respond(b"426 Connection closed; transfer aborted.")
             except (
                 fs.errors.FSError,
                 FilesystemError,
                 FTPPrivilegeException,
                 FilesystemError,
             ) as fe:
-                self.respond(b"550 Transfer failed.")
+                self.respond(
+                    b"451 Requested action aborted: local error in processing."
+                )
                 self.stop_data_channel(
                     abort=True,
                     reason="VFS related exception occurred: {}".format(str(fe)),
                 )
 
-    def recv_file(self, _file, _file_pos=0, cmd="STOR"):
+    def recv_file(self, _file, _file_pos=0, cmd="STOR", preliminary=None):
         """
         Receive a file - to be used with STOR, REST and APPE. A copy would be made on the _data_fs.
         :param _file: File Name to the file that would be written to fs.
         :param _file_pos: Seek file to position before receiving.
         :param cmd: Command used for receiving file.
+        :param preliminary: 1yz reply to send once the transfer can start.
         """
         allowance = self.config.upload_allowance(_file_pos)
         if allowance < 0:
@@ -654,6 +676,7 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
         if not self.start_data_channel(send_recv="recv", recv_limit=allowance):
             # No data connection (425 already sent). Nothing will ever arrive.
             return
+        self.respond(preliminary or b"125 Transfer starting.")
         recv_err = None
         logger.info("Receiving data from {}:{}".format(self.cli_ip, self.cli_port))
         _data_fs_file = sanitize_file_name(
@@ -730,7 +753,9 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
             ) as fe:
                 recv_err = fe
                 self.stop_data_channel(abort=True, reason=str(fe))
-                self.respond("554 {} command failed.".format(cmd))
+                self.respond(
+                    b"451 Requested action aborted: local error in processing."
+                )
             finally:
                 if _file_d and _file_d.fileno() != -1:
                     _file_d.close()
@@ -747,14 +772,23 @@ class FTPHandlerBase(socketserver.BaseRequestHandler):
                     )
                     self.respond(b"226 Transfer complete.")
 
-    def push_data(self, data):
-        """Handy utility to push some data using the data channel"""
-        # ensure data is encoded in bytes
+    def send_listing(self, data):
+        """Send a directory listing over the data channel."""
+        if not self._has_data_connection():
+            self.respond(self._NO_DATA_CONNECTION)
+            return
+        self.respond(b"150 Here comes the directory listing.")
         data = data.encode("utf8") if not isinstance(data, bytes) else data
-        self._data_channel_output_q.put({"type": "raw_data", "data": data})
+        self._data_channel_output_q.put(
+            {"type": "raw_data", "data": data, "done": b"226 Directory send OK."}
+        )
+        self.start_data_channel()
 
     def send_file(self, file_name):
         """Handy utility to send a file using the data channel"""
+        if not self._has_data_connection():
+            self.respond(self._NO_DATA_CONNECTION)
+            return
         if self._data_channel:
             self.respond("125 Data connection already open. Transfer starting.")
         else:

@@ -11,6 +11,8 @@ Conpot (unreleased)
     * Added KNXnet/IP UDP SEARCH/DESCRIPTION gateway honeypot subset (#218)
     * Added HART-IP TCP gateway honeypot subset (session + Cmd 0/20) (#219)
     * Implemented Kamstrup meter KMP login command (CID 0x92) (#177)
+    * FTP replies follow RFC 959: a login is answered with 230 (message of the day as 230- lines), REIN with 220, failures with the code allowed for the command, and each command gets one reply
+    * FTP PASV advertises the address the client connected to (optional passive_address for NAT) and accepts data connections from that client only; STAT names the client and the control port (optional public_port)
 
 Conpot 1.0.0 (release 2026-09-20)
     * Platform rewrite: asyncio runtime (gevent removed), current CPython, GitHub Actions CI

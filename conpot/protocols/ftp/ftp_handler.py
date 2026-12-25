@@ -12,7 +12,12 @@ import tempfile
 import time
 from datetime import datetime
 from conpot.core.filesystem import FilesystemError, FSOperationNotPermitted
-from conpot.protocols.ftp.ftp_utils import FTPPrivilegeException, get_data_from_iter
+from conpot.protocols.ftp.ftp_utils import (
+    FTPPrivilegeException,
+    failure_code,
+    get_data_from_iter,
+    passive_address,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,18 +61,15 @@ class FTPCommandChannel(FTPHandlerBase):
     def do_PASS(self, arg):
         if self.authenticated:
             self.respond(b"503 User already authenticated.")
-        if not self.username:
+        elif not self.username:
             self.respond(b"503 Login with USER first.")
-        if self.authentication_ok(user_pass=arg):
-            if not self.config.motd:
-                self.respond(b"230 Log in Successful.")
-            else:
-                _msg = "220-{}\r\n".format(self.config.motd)
-                self.respond(_msg)
-                self.respond(b"220 ")
+        elif self.authentication_ok(user_pass=arg):
+            motd = str(self.config.motd or "").splitlines()
+            greeting = "".join("230-{}\r\n".format(line) for line in motd)
+            self.respond(greeting + "230 Login successful.")
         else:
             self.invalid_login_attempt += 1
-            self.respond(b"530 Authentication Failed.")
+            self.respond(b"530 Login incorrect.")
 
     def do_HELP(self, arg):
         """Return help text to the client."""
@@ -152,7 +154,7 @@ class FTPCommandChannel(FTPHandlerBase):
             self.respond(_pwd.encode())
         except AssertionError:
             logger.info("FTP CWD specified is not unicode. {}".format(pwd))
-            self.respond(b"FTP CWD not unicode.")
+            self.respond(b"550 Failed to get the current directory.")
 
     def do_TYPE(self, line):
         """Set current type data type to binary/ascii"""
@@ -187,7 +189,7 @@ class FTPCommandChannel(FTPHandlerBase):
         self.username = None
         self._uid = None
         self.authenticated = False
-        self.respond(b"230 Ready for new user.")
+        self.respond(b"220 Service ready for new user.")
 
     # -----------------------------------------------------------------------
     # Next up we have commands that may require some kind of auth and permissions to run.
@@ -215,7 +217,7 @@ class FTPCommandChannel(FTPHandlerBase):
                 )
                 self.respond(m_time.encode())
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except ValueError, fs.errors.FSError, FilesystemError, FTPPrivilegeException:
             # It could happen if file's last modification time
             # happens to be too old (prior to year 1900)
@@ -237,7 +239,7 @@ class FTPCommandChannel(FTPHandlerBase):
                     size = self.config.vfs.getsize(path)
                     self.respond(b"213 %a" % size)
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except (OSError, fs.errors.FSError) as err:
             self.respond(b"550 %a." % self._log_err(err))
 
@@ -249,7 +251,8 @@ class FTPCommandChannel(FTPHandlerBase):
         # return STATus information about ftp data connection
         if not path:
             s = list()
-            s.append("Connected to: {}:{}".format(self.host, self.port))
+            port = self.config.public_port or self.client_sock.getsockname()[1]
+            s.append("Connected to: {}:{}".format(self.client_address[0], port))
             if self.authenticated:
                 s.append("Logged in as: {}".format(self.username))
             else:
@@ -262,7 +265,7 @@ class FTPCommandChannel(FTPHandlerBase):
             else:
                 _type = "Binary"
             s.append("TYPE: {}; STRUcture: File; MODE: Stream".format(_type))
-            if self._data_sock is not None and self._data_channel is False:
+            if self._has_data_connection() and self._data_channel is False:
                 s.append("Passive data channel waiting for connection.")
             elif self._data_channel is True:
                 bytes_sent = (
@@ -303,7 +306,7 @@ class FTPCommandChannel(FTPHandlerBase):
                     _status += "213 End of status."
                     self.respond(_status.encode())
             except FSOperationNotPermitted:
-                self.respond(b"500 Operation not permitted.")
+                self.respond(b"450 Operation not permitted.")
             except (
                 OSError,
                 FilesystemError,
@@ -311,7 +314,7 @@ class FTPCommandChannel(FTPHandlerBase):
                 fs.errors.FSError,
                 FTPPrivilegeException,
             ):
-                self.respond(b"550 STAT command failed.")
+                self.respond(b"450 STAT command failed.")
 
     def do_MKD(self, path):
         """
@@ -325,15 +328,14 @@ class FTPCommandChannel(FTPHandlerBase):
                 path=self.working_dir, user=self._uid, perms="w"
             ):
                 self.config.vfs.makedir(_dir)
-            _mkd = '257 "{}" directory created.'.format(_dir)
-            self.respond(_mkd)
             self.config.vfs.chmod(_dir, self.config.dir_default_perms)
             self.config.vfs.chown(
                 _dir, uid=self._uid, gid=self.config.get_gid(self._uid)
             )
             self.config.vfs.settimes(_dir, datetime.now(), datetime.now())
+            self.respond('257 "{}" directory created.'.format(_dir))
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except FilesystemError, fs.errors.FSError, FTPPrivilegeException:
             self.respond(b"550 Create directory operation failed.")
 
@@ -351,7 +353,7 @@ class FTPCommandChannel(FTPHandlerBase):
                 self.config.vfs.removedir(_path)
             self.respond(b"250 Directory removed.")
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except fs.errors.FSError, FilesystemError, FTPPrivilegeException:
             self.respond(b"550 Remove directory operation failed.")
 
@@ -373,7 +375,7 @@ class FTPCommandChannel(FTPHandlerBase):
             _cwd = '250 "{}" is the current directory.'.format(self.working_dir)
             self.respond(_cwd.encode())
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except fs.errors.FSError, FilesystemError, FTPPrivilegeException:
             self.respond(b"550 Failed to change directory.")
 
@@ -396,7 +398,7 @@ class FTPCommandChannel(FTPHandlerBase):
                     self.config.vfs.remove(path)
                     self.respond(b"250 File removed.")
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except fs.errors.FSError, FilesystemError, FTPPrivilegeException:
             self.respond(b"550 Failed to delete file.")
 
@@ -417,7 +419,7 @@ class FTPCommandChannel(FTPHandlerBase):
                 # file neither a file or a directory.
                 raise AssertionError
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except (
             AssertionError,
             KeyError,
@@ -453,9 +455,9 @@ class FTPCommandChannel(FTPHandlerBase):
                     _move(_file, _dst_file, overwrite=True)
                 self.respond(b"250 Renaming ok.")
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"553 Operation not permitted.")
         except ValueError, fs.errors.FSError, FilesystemError, FTPPrivilegeException:
-            self.respond(b"550 File rename operation failed.")
+            self.respond(b"553 File rename operation failed.")
 
     def do_SITE_CHMOD(self, path, mode):
         """Change file mode. On success return a (file_path, mode) tuple."""
@@ -472,7 +474,7 @@ class FTPCommandChannel(FTPHandlerBase):
                 self.config.vfs.chmod(path, mode)
                 self.respond(b"200 SITE CHMOD successful.")
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except AssertionError, ValueError:
             self.respond(b"501 Invalid SITE CHMOD format.")
         except fs.errors.FSError, FilesystemError, FTPPrivilegeException:
@@ -489,42 +491,60 @@ class FTPCommandChannel(FTPHandlerBase):
         """
         if self._data_channel:
             self.stop_data_channel(purge=True, reason="Switching from PASV mode.")
+        self._drop_data_connection()
         self.active_passive_mode = "PASV"
         # We are in passive mode. Here we would create a simple socket listener.
         self._data_listener_sock = socket.socket()
-        self._data_listener_sock.bind((self._local_ip, 0))
-        ip, port = self._data_listener_sock.getsockname()
-        self.respond(
-            "227 Entering Passive Mode (%s,%u,%u)."
-            % (",".join(ip.split(".")), port >> 8 & 0xFF, port & 0xFF)
-        )
         try:
+            self._data_listener_sock.bind((self._local_ip, 0))
             self._data_listener_sock.listen(1)
-            self._data_listener_sock.settimeout(
-                5
-            )  # Timeout for ftp client to send info
+            port = self._data_listener_sock.getsockname()[1]
+            ip = passive_address(
+                self._local_ip, self.client_address[0], self.config.passive_address
+            )
+            self.respond(
+                "227 Entering Passive Mode (%s,%u,%u)."
+                % (",".join(ip.split(".")), port >> 8 & 0xFF, port & 0xFF)
+            )
             logger.info(
                 "Client {} entering FTP passive mode".format(self.client_address)
             )
             (
                 self._data_sock,
                 (self.cli_ip, self.cli_port),
-            ) = self._data_listener_sock.accept()
+            ) = self._accept_from_client(self._data_listener_sock)
             self._data_sock.settimeout(self._data_sock_timeout)
             logger.info(
                 "Client {} provided ({}:{}) for PASV connection.".format(
                     self.client_address, self.cli_ip, self.cli_port
                 )
             )
+        except socket.error as se:
+            # PASV has had its reply; a transfer command will get 425.
             logger.info(
-                "FTP: starting data channel for client {}".format(self.client_address)
+                "No passive data connection from {}: {}".format(self.client_address, se)
             )
+        finally:
             self._data_listener_sock.close()
-        except (socket.error, socket.timeout) as se:
+
+    def _accept_from_client(self, listener):
+        """Accept the data connection, from the address of the client only.
+
+        Raises:
+            socket.timeout: The client did not connect in time.
+        """
+        deadline = time.monotonic() + self._data_sock_timeout
+        while True:
+            listener.settimeout(max(deadline - time.monotonic(), 0.001))
+            connection, address = listener.accept()
+            if address[0] == self.client_address[0]:
+                return connection, address
             logger.info(
-                "Can't switch to PASV mode.  Error occurred: {}".format(str(se))
+                "Rejected FTP data connection from {}, control client is {}.".format(
+                    address, self.client_address
+                )
             )
-            self.respond(b"550 PASV command failed.")
+            connection.close()
 
     def do_PORT(self, arg):
         """
@@ -570,12 +590,12 @@ class FTPCommandChannel(FTPHandlerBase):
         except ValueError, OverflowError:
             self.respond("501 Invalid PORT format.")
         except socket.error as se:
-            if self._data_channel:
-                self.stop_data_channel(
-                    reason="Can't switch to Active(PORT) mode. Error occurred: {}".format(
-                        str(se)
-                    )
-                )
+            logger.info(
+                "Can't connect to {} for PORT: {}".format(self.client_address, se)
+            )
+            # The command was valid; a transfer command will get 425.
+            self._drop_data_connection()
+            self.respond(b"200 PORT Command Successful. Consider using PASV.")
 
     # -- Data Channel related commands --
 
@@ -588,15 +608,9 @@ class FTPCommandChannel(FTPHandlerBase):
                     # RFC 959 recommends the listing to be sorted.
                     listing.sort()
                     iterator = self.config.vfs.format_list(_path, listing)
-                    self.respond("150 Here comes the directory listing.")
-                    _list_data = get_data_from_iter(iterator)
-                    # Push data to the data channel
-                    self.push_data(_list_data.encode())
-                    # start the command channel
-                    self.start_data_channel()
-                    self.respond(b"226 Directory send OK.")
+                    self.send_listing(get_data_from_iter(iterator))
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"450 Operation not permitted.")
         except (
             OSError,
             fs.errors.FSError,
@@ -604,7 +618,7 @@ class FTPCommandChannel(FTPHandlerBase):
             FTPPrivilegeException,
         ) as err:
             self._log_err(err)
-            self.respond(b"550 LIST command failed.")
+            self.respond(b"450 LIST command failed.")
 
     def do_NLST(self, path):
         """Return a list of files in the specified directory in a compact form to the client."""
@@ -616,14 +630,9 @@ class FTPCommandChannel(FTPHandlerBase):
                 if listing:
                     listing.sort()
                     data = "\r\n".join(listing) + "\r\n"
-                self.respond(b"150 Here comes the directory listing.")
-                # Push data to the data channel
-                self.push_data(data=data)
-                # start the command channel
-                self.start_data_channel()
-                self.respond(b"226 Directory send OK.")
+                self.send_listing(data)
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"450 Operation not permitted.")
         except (
             OSError,
             fs.errors.FSError,
@@ -631,7 +640,7 @@ class FTPCommandChannel(FTPHandlerBase):
             FTPPrivilegeException,
         ) as err:
             self._log_err(err)
-            self.respond(b"550 NLST command failed.")
+            self.respond(b"450 NLST command failed.")
 
     def do_RETR(self, arg):
         """
@@ -646,7 +655,7 @@ class FTPCommandChannel(FTPHandlerBase):
                 else:
                     raise FilesystemError("cmd: RETR. Path requested {} is not a file.")
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"550 Operation not permitted.")
         except (
             OSError,
             fs.errors.FSError,
@@ -705,11 +714,11 @@ class FTPCommandChannel(FTPHandlerBase):
                     os.path.join(self.working_dir, file), _file_seek, cmd=cmd
                 )
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"553 Could not create file.")
         except ValueError as err:
             self._log_err(err)
             self.respond(
-                b"550 STOR command failed. Can't seek file more than its size."
+                b"553 STOR command failed. Can't seek file more than its size."
             )
         except (
             OSError,
@@ -719,7 +728,7 @@ class FTPCommandChannel(FTPHandlerBase):
             FTPPrivilegeException,
         ) as err:
             self._log_err(err)
-            self.respond(b"550 STOR command failed. .")
+            self.respond(b"553 Could not create file.")
 
     def do_REST(self, line):
         """Restart a file transfer from a previous mark."""
@@ -764,10 +773,12 @@ class FTPCommandChannel(FTPHandlerBase):
                 if self.config.stou_prefix:
                     _file_name = self.config.stou_prefix + _file_name
             with self.config.vfs.check_access(path=basedir, user=self._uid, perms="w"):
-                self.respond(b"150 FILE: %a" % _file_name)
-                self.recv_file(os.path.join(basedir, _file_name), 0, cmd="STOR")
+                self.recv_file(
+                    os.path.join(basedir, _file_name),
+                    preliminary=b"150 FILE: %a" % _file_name,
+                )
         except FSOperationNotPermitted:
-            self.respond(b"500 Operation not permitted.")
+            self.respond(b"553 Could not create file.")
 
     # -----------------------------------------------------------------
     # Depreciated/alias commands
@@ -820,6 +831,10 @@ class FTPCommandChannel(FTPHandlerBase):
                 self.respond(b"500 Command %a not understood" % cmd)
                 return
 
+        # Replies keep the order of the commands; only ABOR cuts into a transfer.
+        if self._data_channel and cmd != "ABOR":
+            self._wait_for_event(self._data_channel_send)
+
         # - checking for valid arguments
         if not arg and self.config.COMMANDS[cmd]["arg"] is True:
             self.respond(b"501 Syntax error: command needs an argument")
@@ -853,7 +868,7 @@ class FTPCommandChannel(FTPHandlerBase):
                     arg = ""
                 elif cmd == "STAT":
                     if glob.has_magic(arg):
-                        self.respond(b"550 Globbing not supported.")
+                        self.respond("450 Globbing not supported.")
                         return
                     arg = self.ftp_path(arg or self.working_dir)
                 elif cmd == "SITE CHMOD":
@@ -871,7 +886,9 @@ class FTPCommandChannel(FTPHandlerBase):
                         else:
                             arg = arg or self.working_dir
                     if glob.has_magic(arg):
-                        self.respond(b"550 Globbing not supported.")
+                        self.respond(
+                            "{} Globbing not supported.".format(failure_code(cmd))
+                        )
                         return
                     else:
                         arg = glob.escape(arg)
@@ -916,9 +933,11 @@ class FTPCommandChannel(FTPHandlerBase):
                     line = self._command_channel_input_q.get().decode()
                     # Remove any CR+LF if present
                     line = line[:-2] if line[-2:] == "\r\n" else line
-                    if line:
-                        cmd = line.split(" ")[0].upper()
-                        arg = line[len(cmd) + 1 :]
+                    if not line:
+                        # A blank line is not a command and gets no reply.
+                        continue
+                    cmd = line.split(" ")[0].upper()
+                    arg = line[len(cmd) + 1 :]
                     try:
                         self._pre_process_cmd(line, cmd, arg)
                     except UnicodeEncodeError:
@@ -932,15 +951,17 @@ class FTPCommandChannel(FTPHandlerBase):
                             "Client {} requested path: {} trying to access directory to which it has "
                             "no access to.".format(self.client_address, line)
                         )
-                        self.respond(b"500 Permission denied")
+                        self.respond("{} Permission denied.".format(failure_code(cmd)))
                     except fs.errors.IllegalBackReference:
                         # Trying to access the directory which the current user has no access to
                         self.respond(
-                            b"550 %a points to a path which is outside the user's root directory."
-                            % line
+                            "{} {!a} points to a path which is outside the user's "
+                            "root directory.".format(failure_code(cmd), line)
                         )
                     except FTPPrivilegeException:
-                        self.respond(b"550 Not enough privileges.")
+                        self.respond(
+                            "{} Not enough privileges.".format(failure_code(cmd))
+                        )
                     except (fs.errors.FSError, FilesystemError) as fe:
                         logger.info(
                             "FTP client {} Unexpected error occurred : {}".format(

@@ -48,6 +48,11 @@ sever_timeout = 40
 motd = "Technodrome - Mouser Factory. Authorized personnel only"
 stou_suffix = "conpot_test"
 stou_prefix = "conpot_test"
+# Behind NAT, set the public IPv4 address that PASV should advertise and the
+# control port clients connect to (reported by STAT). Both default to the
+# address and port of the control connection itself.
+# passive_address = "203.0.113.10"
+# public_port = 21
 
 [ftp.ftp_users]
 group = "45:ftp"

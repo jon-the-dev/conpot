@@ -16,6 +16,7 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 import asyncio
+import ipaddress
 import logging
 
 from os import R_OK, W_OK
@@ -29,6 +30,28 @@ import conpot.core as conpot_core
 from conpot.core.upload_quota import UploadQuota
 
 logger = logging.getLogger(__name__)
+
+
+def parse_device_address(value):
+    """Check the optional ``passive_address`` of a template.
+
+    Returns:
+        The IPv4 address as a string, or None if unset.
+
+    Raises:
+        FTPException: The value is not a unicast IPv4 address.
+    """
+    if value is None or value == "":
+        return None
+    try:
+        address = ipaddress.IPv4Address(value if isinstance(value, str) else "")
+    except ValueError:
+        address = None
+    if address is None or address.is_unspecified or address.is_multicast:
+        raise FTPException(
+            "FTP passive_address must be a unicast IPv4 address, not %r" % value
+        )
+    return str(address)
 
 
 class FTPConfig(object):
@@ -103,6 +126,10 @@ class FTPConfig(object):
         # set the connection timeout to 300 secs.
         self.timeout = int(device_info["sever_timeout"])
         self.motd = device_info.get("motd")
+        # Public address and control port of a server behind NAT
+        self.passive_address = parse_device_address(device_info.get("passive_address"))
+        public_port = device_info.get("public_port")
+        self.public_port = int(public_port) if public_port else None
         self.stou_prefix = device_info.get("stou_prefix") or ""
         self.stou_suffix = device_info.get("stou_suffix") or ""
         # Restrict FTP to only enabled FTP commands

@@ -16,6 +16,41 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 
+from ipaddress import ip_address
+
+
+def passive_address(local_ip, peer_ip, override):
+    """The IPv4 address to name in the reply to PASV.
+
+    Args:
+        local_ip: Address of the server end of the control connection.
+        peer_ip: Address of the client.
+        override: Configured public address, for a server behind NAT.
+    """
+    # A loopback override is of no use to a client on another host.
+    if override and (
+        ip_address(peer_ip).is_loopback or not ip_address(override).is_loopback
+    ):
+        return override
+    return local_ip
+
+
+def failure_code(command):
+    """Reply code RFC 959 gives a command that could not be carried out."""
+    return _FAILURE_CODES.get(command, 550)
+
+
+_FAILURE_CODES = {
+    "APPE": 553,
+    "RNTO": 553,
+    "STOR": 553,
+    "STOU": 553,
+    "LIST": 450,
+    "NLST": 450,
+    "STAT": 450,
+}
+
+
 class FTPException(Exception):
     """General FTP related exceptions."""
 
