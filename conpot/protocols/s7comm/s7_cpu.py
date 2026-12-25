@@ -119,10 +119,14 @@ class S7CPU(object):
 class S7Connection(object):
     """State of one client connection to an S7CPU."""
 
-    def __init__(self, cpu):
+    def __init__(self, cpu, reference=0):
         self.cpu = cpu
+        # COTP source reference of this connection
+        self.reference = reference
         self._unlocked = False
         self.pdu_size = DEFAULT_PDU_SIZE
+        # Largest PDU the confirmed TPDU size holds; None if none was confirmed
+        self._tpdu_limit = None
         self.upload = None  # BlockUpload
         self.download = None  # BlockDownload
         self._request_id = 0
@@ -134,9 +138,19 @@ class S7Connection(object):
         self._request_id = self._request_id % 0xFFFF + 1
         return self._request_id
 
+    def limit_to_tpdu(self, code):
+        """Keep PDUs within the confirmed TPDU size code; 0 sets no limit."""
+        # A PDU travels in one TPDU behind the 3 byte COTP DT header.
+        self._tpdu_limit = 2**code - 3 if code else None
+        self.pdu_size = self._within_tpdu(DEFAULT_PDU_SIZE)
+
+    def _within_tpdu(self, size):
+        return size if self._tpdu_limit is None else min(size, self._tpdu_limit)
+
     def negotiate(self, pdu_size):
         """Return the PDU size granted for the requested one."""
-        self.pdu_size = max(min(pdu_size, self.cpu.max_pdu_size), DEFAULT_PDU_SIZE)
+        granted = max(min(pdu_size, self.cpu.max_pdu_size), DEFAULT_PDU_SIZE)
+        self.pdu_size = self._within_tpdu(granted)
         return self.pdu_size
 
     def start_fragments(self, function, data):

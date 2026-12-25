@@ -1,4 +1,5 @@
 Conpot (unreleased)
+    * S7 COTP Connection Confirm echoes the offered TPDU size (at most 1024 bytes) and carries a non-zero source reference per connection; the confirmed size bounds the negotiated PDU size
     * Corrected Modbus Function 17 framing; added per-unit device identifiers and opt-in shared CPU state
     * S7 SZL 0x0011 returns all module identification records (incl. boot loader, hardware version) and SZL 0x0111 a single record; Read SZL responses carry the full 12-byte userdata parameters, so nmap s7-info identifies the honeypot instead of timing out
     * Added Beckhoff ADS/AMS TCP honeypot subset (#277)

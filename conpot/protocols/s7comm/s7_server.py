@@ -22,6 +22,7 @@ from conpot.protocols.s7comm.tpkt import TPKT
 from conpot.protocols.s7comm.cotp import COTP as COTP_BASE_packet
 from conpot.protocols.s7comm.cotp import COTP_ConnectionRequest
 from conpot.protocols.s7comm.cotp import COTP_ConnectionConfirm
+from conpot.protocols.s7comm.cotp import confirmed_tpdu_size
 from conpot.protocols.s7comm.exceptions import ParseException
 from conpot.protocols.s7comm.s7 import S7
 from conpot.protocols.s7comm.s7_blocks import S7BlockStore
@@ -32,6 +33,7 @@ from conpot.core.protocol_wrapper import conpot_protocol
 from conpot.utils.asyncio_serve import serve_tcp_sync_handler
 
 import asyncio
+import itertools
 import logging
 
 logger = logging.getLogger(__name__)
@@ -73,6 +75,8 @@ class S7Server(object):
         )
         self.cpu.max_pdu_size = template.get("max_pdu_size", DEFAULT_PDU_SIZE)
         self.server = None
+        # Source references of the connections, shared by the worker threads
+        self._references = itertools.count(1)
         S7.ssl_lists = self.ssl_lists
         S7.ssl_versions = self.ssl_versions
         S7.memory_map = self.memory_map
@@ -134,7 +138,11 @@ class S7Server(object):
         sock.settimeout(self.timeout)
         return None if body is None else header + body
 
-    def _handle_connection_request(self, sock, frame, cotp_packet, session):
+    def _next_reference(self):
+        """A COTP source reference from 1 to 0xFFFF; zero means "none"."""
+        return (next(self._references) - 1) % 0xFFFF + 1
+
+    def _handle_connection_request(self, sock, frame, cotp_packet, connection, session):
         """Answer a COTP connection request; False if its TSAP is refused."""
         request = COTP_ConnectionRequest().dissect(cotp_packet.payload)
         logger.info(
@@ -149,7 +157,9 @@ class S7Server(object):
         )
         accepted = not self.tsaps or request.dst_tsap in self.tsaps
         if accepted:
-            reply = self._connection_confirm(request)
+            tpdu_size = confirmed_tpdu_size(request.tpdu_size)
+            connection.limit_to_tpdu(tpdu_size)
+            reply = self._connection_confirm(request, connection.reference, tpdu_size)
         else:
             # Disconnect Request: destination and source reference, reason
             reply = COTP_BASE_packet(
@@ -168,14 +178,14 @@ class S7Server(object):
         return accepted
 
     @staticmethod
-    def _connection_confirm(request):
+    def _connection_confirm(request, reference, tpdu_size):
         confirm = COTP_ConnectionConfirm(
             request.src_ref,
-            request.dst_ref,
+            reference,
             0,
             request.src_tsap,
             request.dst_tsap,
-            0x0A,
+            tpdu_size,
         ).assemble()
         return COTP_BASE_packet(0xD0, 0, confirm)
 
@@ -212,7 +222,7 @@ class S7Server(object):
 
     def _serve(self, sock, session):
         connected = False
-        connection = S7Connection(self.cpu)
+        connection = S7Connection(self.cpu, self._next_reference())
         # COTP fragments of the current S7 packet, and their raw frames
         packet, raw = b"", b""
         while True:
@@ -224,7 +234,7 @@ class S7Server(object):
                 cotp_packet = COTP_BASE_packet().parse(TPKT().parse(frame).payload)
                 if cotp_packet.tpdu_type == 0xE0:
                     connected = self._handle_connection_request(
-                        sock, frame, cotp_packet, session
+                        sock, frame, cotp_packet, connection, session
                     )
                     if not connected:
                         return

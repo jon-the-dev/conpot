@@ -16,6 +16,7 @@
 # 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 import hashlib
+import itertools
 import socket
 import time
 import unittest
@@ -1158,3 +1159,101 @@ class TestS7Server(unittest.TestCase):
         reply = self._userdata(sock, follow_up)
         self.assertEqual(unpack("!H", reply[3][10:])[0], 0x8401)
         sock.close()
+
+    def _confirm(self, sock, tpdu_param="c0010a", client_ref=0x000C):
+        """Send a COTP connection request and return the whole confirm frame.
+
+        ``tpdu_param`` is the hex of the TPDU size parameter, or empty.
+        """
+        cotp = (
+            bytes.fromhex("e00000")
+            + pack("!H", client_ref)
+            + bytes.fromhex("00c1020100c2020102" + tpdu_param)
+        )
+        sock.sendall(pack("!BBHB", 3, 0, 5 + len(cotp), len(cotp)) + cotp)
+        header = self._recv_exact(sock, 4)
+        return header + self._recv_exact(sock, unpack("!H", header[2:])[0] - 4)
+
+    def _open(self):
+        sock = socket.create_connection((self.server_host, self.server_port), 2)
+        self.addCleanup(sock.close)
+        return sock
+
+    def test_cotp_confirm_bytes(self):
+        """The confirm has the layout CPUs send: TPDU size, then both TSAPs.
+
+        Layout captured from S7-300 and S7-1500 CPUs, which confirm the offered
+        size 0x09 or 0x0A and name a source reference of their own
+        (github.com/automayt/ICS-pcap, S7 directory).
+        """
+        for code in ("09", "0a"):
+            with self.subTest(code):
+                reply = self._confirm(self._open(), "c001" + code)
+                source_ref = reply[8:10]
+                self.assertNotEqual(source_ref, b"\x00\x00")
+                self.assertEqual(
+                    reply.hex(),
+                    "0300001611d0000c"
+                    + source_ref.hex()
+                    + "00c001"
+                    + code
+                    + "c1020100c2020102",
+                )
+
+    def test_cotp_source_reference_per_connection(self):
+        first, second = self._open(), self._open()
+        first_ref = self._confirm(first)[8:10]
+        second_ref = self._confirm(second)[8:10]
+        self.assertNotIn(b"\x00\x00", (first_ref, second_ref))
+        self.assertNotEqual(first_ref, second_ref)
+        # Kept for as long as the connection lasts
+        self.assertEqual(self._confirm(first)[8:10], first_ref)
+
+    def test_cotp_source_reference_wraps_past_zero(self):
+        self.s7_instance.wrapped._references = itertools.count(0xFFFF)
+        refs = [self._confirm(self._open())[8:10] for _ in range(3)]
+        self.assertEqual(refs, [b"\xff\xff", b"\x00\x01", b"\x00\x02"])
+
+    def test_cotp_tpdu_size_offers(self):
+        """A size is never confirmed above the offer or what the server takes."""
+        cases = {
+            "c00107": "c00107",
+            "c00108": "c00108",
+            # More than the server takes
+            "c0010b": "c0010a",
+            "c001ff": "c0010a",
+            # Not a TPDU size, or no one-byte value: confirmed without one
+            "c00106": "",
+            "c00100": "",
+            "c002000a": "",
+            "": "",
+        }
+        for offered, confirmed in cases.items():
+            with self.subTest(offered=offered):
+                reply = self._confirm(self._open(), offered)
+                self.assertEqual(reply[11:-8].hex(), confirmed)
+                self.assertEqual(reply[-8:].hex(), "c1020100c2020102")
+                self.assertEqual((reply[3], reply[4]), (len(reply), len(reply) - 5))
+
+    def test_tpdu_size_bounds_the_pdu_size(self):
+        """A PDU and its 3 byte DT header fit in the confirmed TPDU."""
+        self.s7_instance.cpu.max_pdu_size = 960
+        for offered, expected in (
+            ("c00107", 125),
+            ("c00108", 253),
+            ("c00109", 509),
+            ("c0010a", 960),
+            ("", 960),
+        ):
+            with self.subTest(offered=offered):
+                sock = self._open()
+                self._confirm(sock, offered)
+                self.assertEqual(self._setup(sock, 1, 1, 960)[2], expected)
+
+    def test_tpdu_size_bounds_replies_without_setup(self):
+        sock = self._open()
+        self._confirm(sock, "c00107")
+        # 14 bytes of header and parameters, 4 of item header
+        for size, error in ((107, 0), (108, 0x8500)):
+            item = s7comm_client.s7._var_item(0x84, 1, 0, size)
+            self.assertEqual(self._job(sock, b"\x04\x01" + item)[2], error)

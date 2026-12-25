@@ -170,10 +170,18 @@ The default template answers for rack 0, slot 2. Any other TSAP gets a COTP
 Disconnect Request and the connection closes (**unverified** against a real
 CPU). Leave ``tsaps`` out to accept every TSAP.
 
+The Connection Confirm names a source reference of its own for each connection
+and confirms the TPDU size the client offered, at most 1024 bytes. Offers below
+128 bytes, or that are not one byte long, are confirmed without a size. The
+layout follows captures of S7-300 and S7-1500 CPUs. **Unverified** against a
+real CPU: the handling of offers above 1024 or below 128 bytes.
+
 The PDU size is capped at ``max_pdu_size`` (240 to 960, default 240 as granted by
 S7-300 CPUs). Variable reads that do not fit are refused with ``0x8500``. Longer
 userdata replies, such as SZL ``0x001C``, are sent in fragments that the client
 asks for one by one, split at the same length as on a CPU 315-2 PN/DP.
+A PDU also has to fit the confirmed TPDU size less its 3 byte header, so a
+client offering 512 bytes is granted at most 509.
 
 S7 packets split over COTP fragments are reassembled, up to 8192 bytes. A frame
 must arrive completely within 5 seconds of its first byte.
