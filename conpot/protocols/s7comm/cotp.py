@@ -7,6 +7,21 @@ import struct
 from conpot.protocols.s7comm.exceptions import ParseException
 from conpot.utils.networking import str_to_bytes
 
+# ISO 8073 TPDU size codes (2**code octets). Class 0 starts at 128 octets; CPUs
+# were captured confirming 512 and 1024, the largest accepted here.
+_MIN_TPDU_SIZE_CODE = 0x07
+_MAX_TPDU_SIZE_CODE = 0x0A
+
+
+def confirmed_tpdu_size(offered):
+    """Return the TPDU size code to confirm for an offered one, or 0 for none.
+
+    The responder may lower the offered size but never raise it.
+    """
+    if offered < _MIN_TPDU_SIZE_CODE:
+        return 0
+    return min(offered, _MAX_TPDU_SIZE_CODE)
+
 
 class COTP(object):
     def __init__(self, tpdu_type=0, opt_field=0, payload="", trailer=""):
@@ -137,7 +152,9 @@ class COTPConnectionPacket:
                     raise ParseException(
                         "s7comm", "malformed variable header structure"
                     )
-                self.tpdu_size = chunk_param_data[0]
+                # The value is one octet; ignore the parameter otherwise.
+                if chunk_param_length == 1:
+                    self.tpdu_size = chunk_param_data[0]
             # Unknown ISO 8073 options: skip so the honeypot stays resilient.
 
             chunk = chunk[2 + chunk_param_length :]
@@ -152,8 +169,11 @@ class COTP_ConnectionConfirm(COTPConnectionPacket):
         super().__init__(dst_ref, src_ref, opt_field, src_tsap, dst_tsap, tpdu_size)
 
     def assemble(self):
+        # Parameter order as captured from CPUs: TPDU size, then the TSAPs.
+        tpdu_size = pack("!BBB", 0xC0, 1, self.tpdu_size) if self.tpdu_size else b""
         return (
             pack("!HHB", self.dst_ref, self.src_ref, self.opt_field)
+            + tpdu_size
             + self._pack_tsap_param(0xC1, self.src_tsap)
             + self._pack_tsap_param(0xC2, self.dst_tsap)
         )
