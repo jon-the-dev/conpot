@@ -1,7 +1,6 @@
 import fs
 import os
 import logging
-import socket
 import tftpy
 import time
 from tftpy import TftpException, TftpErrors
@@ -39,9 +38,6 @@ class TFTPStateServerExpectDAT(TftpStateExpectDAT):
 
 
 class TFTPState(tftpy.TftpStates.TftpState):
-    def __int__(self, context):
-        super().__init__(context)
-
     def handle(self, pkt, raddress, rport):
         raise NotImplementedError
 
@@ -90,12 +86,13 @@ class TFTPServerState(TFTPState):
         else:
             full_path = os.path.join(self.context.root, pkt.filename.lstrip("/"))
         try:
-            logger.info("Full path of file to be uploaded is {}".format(full_path))
-            self.full_path = full_path
-        except fs.errors.FSError:
+            self.context.vfs.norm_path(full_path)
+        except fs.errors.IllegalBackReference, fs.errors.FSError:
             logger.warning("requested file is not within the server root - bad")
-            self.sendError(TftpErrors.IllegalTftpOp)
+            self.sendError(TftpErrors.AccessViolation)
             raise TftpException("Bad file path")
+        logger.info("Full path of the requested file is {}".format(full_path))
+        self.full_path = full_path
         self.context.file_to_transfer = pkt.filename
         return sendoack
 
@@ -107,14 +104,12 @@ class TFTPStateServerRecvRRQ(TFTPServerState):
         sendoack = self.serverInitial(pkt, raddress, rport)
         path = self.full_path
         logger.info("Opening file %s for reading" % path)
-        if self.context.vfs.norm_path(path):
-            self.context.fileobj = self.context.vfs.open(
-                path.replace(self.context.root + "/", ""), "rb"
-            )
-        else:
-            logger.info("File not found: %s", path.replace(self.context.root + "/", ""))
+        name = path.replace(self.context.root + "/", "")
+        if not self.context.vfs.isfile(name):
+            logger.info("File not found: %s", name)
             self.sendError(TftpErrors.FileNotFound)
             raise TftpException("File not found: {}".format(path))
+        self.context.fileobj = self.context.vfs.open(name, "rb")
 
         # Options negotiation.
         if sendoack and "tsize" in self.context.options:
@@ -249,28 +244,6 @@ class TFTPContextServer(tftpy.TftpContexts.TftpContextServer):
         False  # Since with UDP, we can't differentiate between when a user disconnected
     )
     # after successful upload and when the client timed out, we would allow file copy on data_fs only once
-
-    def __int__(self, host, port, timeout, root, dyn_file_func, upload_open):
-        tftpy.TftpContexts.TftpContextServer.__init__(
-            self,
-            host=host,
-            port=port,
-            timeout=timeout,
-            root=root,
-            dyn_file_func=None,
-            upload_open=None,
-        )
-        self.state = TFTPStateServerStart(self)
-        self.log = logger
-        self.state.log = logger
-        self.root = root
-        if self.sock:
-            self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            self.sock.bind("", 0)
-        self.data_fs_fileobj = None
-        self.vfs = None
-        self.data_fs = None
-        self.sock.setblocking(False)
 
     def start(self, buffer):
         logger.debug(
