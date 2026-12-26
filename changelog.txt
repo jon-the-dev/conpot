@@ -15,6 +15,7 @@ Conpot (unreleased)
     * FTP replies follow RFC 959: a login is answered with 230 (message of the day as 230- lines), REIN with 220, failures with the code allowed for the command, and each command gets one reply
     * FTP PASV advertises the address the client connected to (optional passive_address for NAT) and accepts data connections from that client only; STAT names the client and the control port (optional public_port)
     * Docker image starts with the default template again, also with a read-only root file system; uploads are kept in /var/lib/conpot/data (new --data_dir option) instead of inside the installed package
+    * TFTP answers a read of a missing file with error 1 (file not found) and a path outside the root with error 2 (access violation) instead of staying silent
 
 Conpot 1.0.0 (release 2026-09-20)
     * Platform rewrite: asyncio runtime (gevent removed), current CPython, GitHub Actions CI

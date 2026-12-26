@@ -80,6 +80,61 @@ class TestTFTPServer(unittest.TestCase):
             _, _data_fs = conpot_core.get_vfs("tftp")
             _data_fs.remove("download")
 
+    def test_uploaded_file_can_be_read_back(self):
+        src = self._source_file(100)
+        self.client.upload("back/again.bin", src, timeout=5)
+        vfs = self.tftp_server.vfs
+        self.addCleanup(vfs.remove, "back/again.bin")
+        _, data_fs = conpot_core.get_vfs("tftp")
+        self.addCleanup(
+            data_fs.remove, self._wait_uploaded(data_fs, needle="again-bin")
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            target = os.path.join(directory, "again.bin")
+            self.client.download("back/again.bin", target, timeout=5)
+            self.assertTrue(filecmp.cmp(target, src, shallow=False))
+
+    def _first_reply(self, request):
+        """The server's first datagram in answer to a raw request."""
+        client = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        client.settimeout(2)
+        try:
+            client.sendto(
+                request,
+                (
+                    self.tftp_server.server.server_host,
+                    self.tftp_server.server.server_port,
+                ),
+            )
+            return client.recvfrom(516)[0]
+        finally:
+            client.close()
+
+    def _assert_session_closed(self):
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if self.tftp_server._active_sessions == 0:
+                return
+            time.sleep(0.02)
+        self.fail("the TFTP session stayed open")
+
+    def test_rrq_for_a_missing_file_gets_file_not_found(self):
+        for request in (
+            b"\x00\x01no-such-file\x00octet\x00",
+            b"\x00\x01no/such/dir/file\x00octet\x00",
+            b"\x00\x01no-such-file\x00octet\x00tsize\x000\x00",
+        ):
+            with self.subTest(request=request):
+                self.assertEqual(self._first_reply(request)[:4], b"\x00\x05\x00\x01")
+                self._assert_session_closed()
+
+    def test_request_outside_root_gets_access_violation(self):
+        for opcode in (b"\x00\x01", b"\x00\x02"):
+            with self.subTest(opcode=opcode):
+                request = opcode + b"../../../etc/passwd\x00octet\x00"
+                self.assertEqual(self._first_reply(request)[:4], b"\x00\x05\x00\x02")
+                self._assert_session_closed()
+
     @unittest.skipUnless(os.path.isdir("/proc/self/fd"), "needs /proc/self/fd")
     def test_wrq_outside_root_does_not_leak_socket(self):
         """A WRQ whose filename escapes the root must close its transfer socket
